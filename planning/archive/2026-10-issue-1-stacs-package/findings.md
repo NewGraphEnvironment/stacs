@@ -61,7 +61,7 @@ becoming a junk drawer.
 
 **It carries no NGE context.** It is a public tool (soul `newgraph.md`, three-layer
 architecture), so the STAC host, database, API URL, bucket and collection are parameters
-supplied by each catalogue repo, never package defaults. `root@geopro` and
+supplied by each catalogue repo, never package defaults. `<user>@<host>` and
 `images.a11s.one` stay in `stac_dem_bc` and its siblings.
 
 ### Modules
