@@ -20,7 +20,7 @@ that is done to a published catalogue belongs here.
   both directions, and every item body compared by digest. Never by count: a STAC API
   omits ids it does not have without reporting an error, so equal counts can hide unequal
   sets. A body that could not be read is an error, never "unchanged".
-- **Register** with upserts only, collection before items. Nothing deletes. `drift`
+- **Register** with upserts only, collection before items. It deletes nothing. `drift`
   registers only what the API is missing or serves differently, which keeps it stateless:
   a skipped run is picked up by the next one. Every write is followed by a check that the
   API now serves the body that was sent.
@@ -125,6 +125,7 @@ stacs verify   --config stacs.toml --out-dir verify_report/   # changes nothing
 stacs register --config stacs.toml --mode drift               # what the API lacks or serves stale
 stacs register --config stacs.toml --mode all --dryrun
 stacs register --config stacs.toml --mode ids --ids-file ids.txt
+stacs remove   --config stacs.toml --ids-file withdrawn.txt   # items no longer published
 stacs audit    --config stacs.toml --dir build/items/ --expect 120
 stacs validate --dir build/items/
 
@@ -155,6 +156,16 @@ a collection id that does not match the published `collection.json`, an item lin
 duplicated, outside the collection's scheme (http and https count as one) or pointing at a
 body that names another id, a body that could not be fetched, an item that fails the audit,
 an unreachable host.
+
+`register` deletes nothing, so an item the catalogue has withdrawn stays in the API, and
+`verify` reports it orphaned, until `remove` takes it out. Publish the collection without
+the items first, then name them, one id a line. `remove` refuses the whole list if the
+published collection still links one of them, and never looks for orphans itself. It
+removes them from the one collection in a single statement, all or none, then asks the API
+again and fails if one is still served. An id the API does not serve is skipped, so a
+second run is safe. `--dryrun` checks the ids and reaches the API and the host. To put an
+item back, publish it again and `register`, or `stacs load items` with its JSON. One run
+takes a few thousand ids; a longer list is refused, to be split.
 
 `ids` mode checks only the ids it registered. If `collection.json` changed, run `verify`
 after it: pgstac serves items hydrated against their collection, so a collection change can

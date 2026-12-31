@@ -26,7 +26,9 @@ These were each learned in production and are the reason the code is being packa
 rather than copied:
 
 - **Never delete-then-load.** `pgstac.items.collection` is `ON DELETE CASCADE`; dropping
-  the collection row destroys every item. Registration is upsert-only.
+  the collection row destroys every item. Registration is upsert-only, and the only thing
+  that deletes is `remove`: ids the caller names, from one collection, refused while the
+  published collection links one. Never make it take "whatever is orphaned".
 - **Collection before items**, for the same foreign key.
 - **Never verify by count.** Compare id sets in both directions, then compare bodies by
   digest. A `/search` on a list of ids silently omits ids that do not exist, and a

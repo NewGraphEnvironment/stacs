@@ -1,6 +1,7 @@
 """Register a published catalogue into pgstac, and prove it arrived.
 
-Upsert only, collection before items, and nothing in this module deletes.
+Registering is upsert only, collection before items, and deletes nothing. The one thing
+here that deletes is `remove`, which takes named items out of one collection (below).
 `pgstac.items.collection` is `ON DELETE CASCADE`: dropping a collection row destroys every
 item in it, which is how a delete-then-load once took a catalogue offline. A load that
 fails here leaves the previous rows serving: an upsert never removes one.
@@ -24,6 +25,10 @@ Modes:
   it asks the API what it has, so a skipped run is picked up by the next one.
 - `all`: register every published item.
 - `ids`: register exactly the ids in a file.
+
+`remove` is separate from the modes: it takes the items named in a file out of the API,
+once the published collection no longer links them. It never removes "whatever is
+orphaned", and never a collection row.
 """
 
 import hashlib
@@ -59,6 +64,11 @@ LOADED_MARK = "STACS_LOADED"
 # `fire` class that keeps its connection as `_db` (0.9.6 to 0.10.0), and fire resolves a
 # private member like any other, so this opens the connection the load opens.
 _DB_QUERY = "SELECT current_database()"
+
+# The removal statement travels as one argument of the host's launcher, and Linux caps a
+# single argument at 128 KiB. Refused here rather than failing there as "Argument list too
+# long"; the list is not split, because one statement is what makes it all or nothing.
+_REMOVE_SQL_MAX = 100_000
 
 # Interpolated into a remote shell, so restricted rather than quoted alone.
 _DB_NAME = re.compile(r"[A-Za-z0-9_]+")
@@ -220,14 +230,46 @@ def ndjson_write(paths, out, expect_collection: str | None = None) -> int:
     return n
 
 
+def removal_sql(collection_id: str, ids) -> str:
+    """One statement that removes exactly these items from one collection, or none.
+
+    `pgstac.delete_item` raises on an id the collection does not hold, and the statement is
+    one transaction, so an id that vanished since it was looked up removes nothing. It
+    returns how many it removed. Always given the collection: without it pgstac removes the
+    id from whichever collection holds it.
+
+    The ids travel as a JSON array in one SQL literal: `json.dumps` escapes everything but
+    ASCII, and only `'` is left for SQL to misread (pgstac needs
+    `standard_conforming_strings`, so a backslash is itself).
+
+    Examples:
+        >>> print(removal_sql("my-collection", ["a"]))
+        SELECT count(pgstac.delete_item(id, 'my-collection')) FROM jsonb_array_elements_text('["a"]'::jsonb) AS t(id)
+    """
+    ids = list(ids)
+    if not ids:
+        raise ValueError("no ids to remove")
+    if not isinstance(collection_id, str) or not collection_id.strip():
+        raise ValueError(f"invalid collection id: {collection_id!r}")
+
+    def literal(s):
+        return "'" + s.replace("'", "''") + "'"
+    return (f"SELECT count(pgstac.delete_item(id, {literal(collection_id)})) "
+            f"FROM jsonb_array_elements_text({literal(json.dumps(ids))}::jsonb) AS t(id)")
+
+
 def remote_script(t: Transport, kind: str, expected: int,
-                  collection_id: str | None = None) -> str:
+                  collection_id: str | None = None, removing: int | None = None) -> str:
     """The script the host runs, payload on stdin. Every caller value is quoted.
 
     `kind` is `items`, `collections` or `queryables`. Queryables are loaded with
     `load_queryables` for `collection_id` alone, and never with `--delete_missing`:
     pypgstac replaces every row of a name that overlaps the collections it is given, so
     naming any other collection would narrow or remove that collection's queryable.
+
+    `removal` is the one kind that deletes. Its payload is `removal_sql`'s statement, one
+    line, run through the launcher's own connection, and `removing` is the count the
+    statement must return.
 
     The line count is checked on the RECEIVING side: if the sender dies mid-stream the
     remote `cat` sees EOF, and pypgstac would load a syntactically valid short file and
@@ -267,8 +309,10 @@ def remote_script(t: Transport, kind: str, expected: int,
         >>> shlex.split(line)[1:4]
         ['load_queryables', '$__stacs_tmp', "--collection_ids=['my-collection']"]
     """
-    if kind not in ("items", "collections", "queryables"):
+    if kind not in ("items", "collections", "queryables", "removal"):
         raise ValueError(f"unknown load kind: {kind!r}")
+    if (kind == "removal") != (removing is not None):
+        raise ValueError("a count to remove is given with, and only with, a removal")
     if (kind == "queryables") != (collection_id is not None):
         raise ValueError("a collection id is given with, and only with, a queryables load")
     if kind == "queryables" and (not isinstance(collection_id, str)
@@ -327,6 +371,12 @@ def remote_script(t: Transport, kind: str, expected: int,
         # a positional argument.
         ids = q(f"--collection_ids={[collection_id]!r}")
         sub.append(f'{launcher} load_queryables "$__stacs_tmp" {ids} || exit 1')
+    elif kind == "removal":
+        sub.append(f'__stacs_gone=$({launcher} _db query_one "$(cat "$__stacs_tmp")") '
+                   f'|| exit 1')
+        sub.append(f'if [ "$__stacs_gone" != {int(removing)} ]; then echo "FATAL: the '
+                   f'database reports $(printf %q "$__stacs_gone") item(s) removed, '
+                   f'expected {int(removing)}" >&2; exit 1; fi')
     else:
         sub.append(f'{launcher} load {kind} "$__stacs_tmp" --method upsert || exit 1')
     sub.append(f'echo "{LOADED_MARK} $__stacs_n {kind} $__stacs_db"')
@@ -410,9 +460,10 @@ def load_queryables(t: Transport, collection_id: str, declared: dict,
 
 
 def _send(t: Transport, kind: str, payload: Path, lines: int, dryrun: bool, log,
-          collection_id: str | None = None) -> int:
+          collection_id: str | None = None, removing: int | None = None) -> int:
     """Run the remote script with `payload` on stdin, and require its success line."""
-    log(f"{kind:<8}: {lines}")
+    what = f"load of {lines} {kind}" if removing is None else f"removal of {removing} item(s)"
+    log(f"{kind:<8}: {lines if removing is None else removing}")
     log(f"payload : {payload.stat().st_size} bytes")
     log(f"target  : {t.db} db on {t.host}")
     # The probe is read-only, so a dryrun runs it too; it stops before the remote script.
@@ -423,7 +474,7 @@ def _send(t: Transport, kind: str, payload: Path, lines: int, dryrun: bool, log,
         return 0
     with open(payload, "rb") as fh:
         r = subprocess.run(_ssh(t, "bash -c " + shlex.quote(
-            remote_script(t, kind, lines, collection_id))), stdin=fh,
+            remote_script(t, kind, lines, collection_id, removing))), stdin=fh,
             stdout=subprocess.PIPE)
     # Split on "\n" alone, never `text=True` or `splitlines()`: universal newlines and
     # splitlines also break at "\r", "\x1c", "\x85" ..., which would cut
@@ -436,17 +487,23 @@ def _send(t: Transport, kind: str, payload: Path, lines: int, dryrun: bool, log,
             log(line.rstrip("\r"))
     if r.returncode != 0:
         raise RegisterError(
-            f"load of {lines} {kind} failed on {t.host} (exit {r.returncode}). "
+            f"{what} failed on {t.host} (exit {r.returncode}). "
             + ("Some of these items may have been committed before the failure "
                "(pypgstac commits per chunk); re-running is safe, every load is "
                "an upsert." if kind == "items" else
                "It is one transaction, but a failure reported after its commit (a "
                "dropped connection) leaves it loaded; re-running is safe."
-               if kind == "queryables" else "Nothing was loaded."))
+               if kind == "queryables" else
+               "It is one transaction, all or nothing, but a failure reported after its "
+               "commit (a dropped connection) leaves the items removed; re-running is "
+               "safe, an id no longer served is skipped."
+               if kind == "removal" else "Nothing was loaded."))
     if f"{LOADED_MARK} {lines} {kind} {t.db}" not in out_lines:
-        raise RegisterError(f"load of {lines} {kind} on {t.host} exited 0 without "
-                            f"confirming it loaded into {t.db}; treat it as failed")
-    log(f"loaded   : {lines} {kind}")
+        raise RegisterError(f"{what} on {t.host} exited 0 without confirming it "
+                            f"{'loaded into' if removing is None else 'removed from'} "
+                            f"{t.db}; treat it as failed")
+    log(f"loaded   : {lines} {kind}" if removing is None else
+        f"removed  : {removing} item(s)")
     log(f"reached  : {t.db}")
     return lines
 
@@ -506,6 +563,48 @@ def run(target: Target, mode: str, ids_file=None, dryrun: bool = False,
         return 1
 
 
+def _published_links(target: Target, coll_file: Path, log) -> list[tuple[str, str]]:
+    """(id, absolute href) of every item the published collection links, with the file
+    itself left at `coll_file`. Refuses one that is not the target's collection."""
+    coll_url = target.bucket_url.rstrip("/") + "/collection.json"
+    log("fetching published collection.json ...")
+    try:
+        coll_file.write_bytes(_read_url(coll_url, 300))
+        coll = json.loads(coll_file.read_bytes())
+    except Exception as e:  # noqa: BLE001 -- any way of not reading it is a refusal
+        raise RegisterError(f"could not read {coll_url}: {e}") from e
+    if not isinstance(coll, dict):
+        raise RegisterError(f"{coll_url} is not a JSON object")
+    # The configured id and the bucket name two different things, so neither can be
+    # checked against the other by name. The id INSIDE the fetched file reconciles
+    # them. An API answers an unknown collection with 200 and zero features, so a
+    # mismatch would report every item missing and register them under an id the
+    # fetch never came from.
+    if coll.get("id") != target.collection_id:
+        raise RegisterError(
+            f"collection id mismatch: expecting {target.collection_id!r}, "
+            f"collection.json at {target.bucket_url} is {coll.get('id')!r}. Either "
+            f"the published catalogue has not been migrated to the expected id yet "
+            f"(publish it; do not change the expected id to make this pass), or "
+            f"bucket_url points at a different catalogue.")
+    try:
+        links = collection_item_links(coll_file)
+    except ValueError as e:
+        raise RegisterError(str(e)) from e
+    # Relative hrefs (normal in a self-contained catalogue) resolve against the
+    # collection's own URL. The id is still the basename. Within the collection's
+    # scheme family: a file:// link in a collection served over https would have a
+    # local file read, and in `all`, `ids` or `drift` upserted and served by the API
+    # (#19). Refused before anything is fetched, as a malformed link list is.
+    resolved = []
+    for i, h in links:
+        try:
+            resolved.append((i, resolve_href(coll_url, h)))
+        except ValueError as e:
+            raise RegisterError(f"item link of {i!r} cannot be read: {e}") from e
+    return resolved
+
+
 def _run(target, mode, ids_file, dryrun, out_dir, log, warn) -> int:
     if mode not in MODES:
         raise RegisterError(f"unknown mode {mode!r}; one of {', '.join(MODES)}")
@@ -529,44 +628,8 @@ def _run(target, mode, ids_file, dryrun, out_dir, log, warn) -> int:
         work = Path(work)
 
         # --- the published set ------------------------------------------------
-        coll_url = target.bucket_url.rstrip("/") + "/collection.json"
-        log("fetching published collection.json ...")
         coll_file = work / "collection.json"
-        try:
-            coll_file.write_bytes(_read_url(coll_url, 300))
-            coll = json.loads(coll_file.read_bytes())
-        except Exception as e:  # noqa: BLE001 -- any way of not reading it is a refusal
-            raise RegisterError(f"could not read {coll_url}: {e}") from e
-        if not isinstance(coll, dict):
-            raise RegisterError(f"{coll_url} is not a JSON object")
-        # The configured id and the bucket name two different things, so neither can be
-        # checked against the other by name. The id INSIDE the fetched file reconciles
-        # them. An API answers an unknown collection with 200 and zero features, so a
-        # mismatch would report every item missing and register them under an id the
-        # fetch never came from.
-        if coll.get("id") != target.collection_id:
-            raise RegisterError(
-                f"collection id mismatch: expecting {target.collection_id!r}, "
-                f"collection.json at {target.bucket_url} is {coll.get('id')!r}. Either "
-                f"the published catalogue has not been migrated to the expected id yet "
-                f"(publish it; do not change the expected id to make this pass), or "
-                f"bucket_url points at a different catalogue.")
-        try:
-            links = collection_item_links(coll_file)
-        except ValueError as e:
-            raise RegisterError(str(e)) from e
-        # Relative hrefs (normal in a self-contained catalogue) resolve against the
-        # collection's own URL. The id is still the basename. Within the collection's
-        # scheme family: a file:// link in a collection served over https would have a
-        # local file read, and in `all`, `ids` or `drift` upserted and served by the API
-        # (#19). Refused before anything is fetched, as a malformed link list is.
-        resolved = []
-        for i, h in links:
-            try:
-                resolved.append((i, resolve_href(coll_url, h)))
-            except ValueError as e:
-                raise RegisterError(f"item link of {i!r} cannot be read: {e}") from e
-        links = resolved
+        links = _published_links(target, coll_file, log)
         log(f"published  : {len(links)}")
 
         # --- what to fetch ----------------------------------------------------
@@ -784,7 +847,7 @@ def _run(target, mode, ids_file, dryrun, out_dir, log, warn) -> int:
                     f"after registering, {len(missing)} published item(s) are not "
                     f"served and {len(changed)} are served with a different body, e.g. "
                     f"{(missing + changed)[:5]}")
-            # Orphans are not this run's failure: nothing here deletes.
+            # Orphans are not this run's failure: only `remove` deletes.
             log("OK: every published item is served with the published body")
         elif todo:
             try:
@@ -807,6 +870,82 @@ def _run(target, mode, ids_file, dryrun, out_dir, log, warn) -> int:
             log("note: 'ids' checks only the ids it registered; run 'verify' if "
                 "collection.json changed")
         log(f"DONE: {len(todo)} item(s) registered to {target.collection_id}")
+        return 0
+
+
+def remove(target: Target, ids_file, dryrun: bool = False, log=print, warn=None) -> int:
+    """Take the items named in `ids_file` out of the API. Returns the exit status.
+
+    For items a catalogue has withdrawn: publish the collection without them first, then
+    name them here. An id the published collection still links is refused, whatever the
+    file says, because the next `register` would put it back and `verify` would call it
+    missing until then. An id the API does not serve is reported and skipped, so running
+    this twice is safe. Every refusal comes before the write; `dryrun` stops just short
+    of it, having reached the API and the host.
+    """
+    warn = warn or (lambda m: print(m, file=sys.stderr))
+    try:
+        return _remove(target, ids_file, dryrun, log)
+    except RegisterError as e:
+        warn(f"ERROR: {e}")
+        return 1
+
+
+def _serving(target, ids) -> list[str]:
+    try:
+        return sorted(bodies_serving(ids, target.collection_id, target.api,
+                                     chunk=target.chunk))
+    except (RuntimeError, ValueError) as e:
+        raise RegisterError(f"could not ask the API which ids it serves: {e}") from e
+
+
+def _remove(target, ids_file, dryrun, log) -> int:
+    target.check()
+    if target.transport is None:
+        raise RegisterError("remove writes, and no transport is configured")
+    target.transport.check()
+    ids = _read_ids_file(ids_file)
+    log(f"collection : {target.collection_id}")
+    log(f"named      : {len(ids)}")
+    with tempfile.TemporaryDirectory(prefix="stacs.") as work:
+        work = Path(work)
+        links = _published_links(target, work / "collection.json", log)
+        log(f"published  : {len(links)}")
+        linked = sorted(set(ids) & {i for i, _ in links})
+        if linked:
+            raise RegisterError(
+                f"{len(linked)} of the {len(ids)} id(s) are still linked by the published "
+                f"collection, e.g. {linked[:3]}. Publish it without them first; nothing "
+                f"removed")
+        _api_probe(target)
+        served = _serving(target, ids)
+        absent = sorted(set(ids) - set(served))
+        if absent:
+            log(f"not served : {len(absent)}, skipped, e.g. {absent[:3]}")
+        log(f"to remove  : {len(served)}")
+        if served:
+            sql = removal_sql(target.collection_id, served)
+            if len(sql) > _REMOVE_SQL_MAX:
+                raise RegisterError(
+                    f"{len(served)} ids are too many for one removal ({len(sql)} "
+                    f"characters, at most {_REMOVE_SQL_MAX}); name them in smaller files. "
+                    f"Nothing removed")
+            for i in served[:3]:
+                log(f"  {i}")
+            payload = work / "removal.sql"
+            payload.write_text(sql + "\n", encoding="utf-8")
+            sent = _send(target.transport, "removal", payload, 1, dryrun, log,
+                         removing=len(served))
+            if not sent:
+                return 0
+            left = _serving(target, served)
+            if left:
+                raise RegisterError(f"after removing, {len(left)} id(s) are still served "
+                                    f"by {target.collection_id}, e.g. {left[:3]}")
+        elif dryrun:
+            probe(target.transport)
+            log(f"[dryrun] reached {target.transport.host}")
+        log(f"DONE: {len(served)} item(s) removed from {target.collection_id}")
         return 0
 
 

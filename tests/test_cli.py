@@ -595,3 +595,36 @@ def test_load_items_takes_the_flag_and_load_collection_does_not():
     kinds = load._subparsers._group_actions[0].choices
     assert "require_receipt" in {a.dest for a in kinds["items"]._actions}
     assert "require_receipt" not in {a.dest for a in kinds["collection"]._actions}
+
+
+# =============================================================================
+# remove
+# =============================================================================
+
+@pytest.fixture
+def captured_remove(monkeypatch):
+    seen = {}
+
+    def fake(target, ids_file, dryrun=False):
+        seen.update(target=target, ids_file=ids_file, dryrun=dryrun)
+        return 0
+    monkeypatch.setattr(cli, "remove", fake)
+    return seen
+
+
+def test_remove_builds_the_target_and_passes_the_file(cfg_file, captured_remove):
+    assert cli.main(["remove", "--config", str(cfg_file), "--ids-file", "ids.txt"]) == 0
+    t = captured_remove["target"]
+    assert (t.collection_id, t.transport.db) == ("any-collection", "stacdb")
+    assert (captured_remove["ids_file"], captured_remove["dryrun"]) == ("ids.txt", False)
+
+
+def test_remove_passes_dryrun(cfg_file, captured_remove):
+    assert cli.main(["remove", "--config", str(cfg_file), "--ids-file", "i", "--dryrun"]) == 0
+    assert captured_remove["dryrun"] is True
+
+
+def test_remove_needs_its_ids_file(cfg_file, captured_remove, capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["remove", "--config", str(cfg_file)])
+    assert e.value.code == 2 and captured_remove == {}
