@@ -13,10 +13,14 @@ flags override them -- except the asset rules, which a flag may ADD to and never
 loosen: a catalogue's declared rules are what stop a half-done rename from loading, and
 an override that removed them would reopen exactly that. No setting is a secret; the
 database password stays on the STAC host and is named, not given (`password_env`).
+
+The STAC host may also come from the environment: `STACS_HOST` is read when neither
+`--host` nor `[transport] host` gives one.
 """
 
 import argparse
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -37,6 +41,9 @@ CONFIG_KEYS = {
     "tuning": {"page_size", "chunk", "fetch_workers"},
     "queryables": None,
 }
+
+# Where the ssh target is looked for last, so a config can be shared without naming one.
+HOST_ENV = "STACS_HOST"
 
 
 class ConfigError(Exception):
@@ -134,15 +141,27 @@ def _pick(flag, cfg: dict, table: str, key: str, name: str, required=True):
     return value
 
 
+def _blank(value) -> bool:
+    """Not given: missing or only whitespace. A value of another type is not blank, so
+    `host = 0` is refused by `Transport.check` rather than read as no host."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def build_transport(args, cfg: dict) -> Transport:
     t = dict(cfg.get("transport", {}))
     if args.host is not None:
+        # Even an empty one: `--host "$X"` with X unset is a mistake to report, not a
+        # request for the config's host or the environment's.
         t["host"] = args.host
+    elif _blank(t.get("host")):
+        t["host"] = os.environ.get(HOST_ENV)
     if args.db is not None:
         t["db"] = args.db
-    for key in ("host", "db"):
-        if not t.get(key):
-            raise ConfigError(f"--{key} is required (flag, or {key} in [transport])")
+    if _blank(t["host"]):
+        raise ConfigError(f"--host is required (flag, host in [transport], or the "
+                          f"{HOST_ENV} environment variable)")
+    if not t.get("db"):
+        raise ConfigError("--db is required (flag, or db in [transport])")
     if "pypgstac" in t and isinstance(t["pypgstac"], str):
         raise ConfigError("[transport] pypgstac must be a list, e.g. "
                           "[\"uv\", \"run\", \"pypgstac\"]")
@@ -299,7 +318,8 @@ def _catalogue_flags(p):
 
 
 def _transport_flags(p):
-    p.add_argument("--host", help="ssh target for the STAC host")
+    p.add_argument("--host", help=f"ssh target for the STAC host (default: host in "
+                                   f"[transport], then ${HOST_ENV})")
     p.add_argument("--db", help="pgstac database name")
 
 

@@ -71,7 +71,7 @@ require = "data"        # every item must carry this asset key
 forbid = ["legacy"]     # no item may carry any of these
 
 [transport]             # only for commands that write
-host = "user@stac-host.example.org"
+host = "user@stac-host.example.org"   # or leave it out and set STACS_HOST
 db = "pgstac"
 env_file = "/srv/stac/.env"           # sourced on the host before loading
 workdir = "/srv/stac"                 # cd here on the host
@@ -90,6 +90,15 @@ fetch_workers = 20
 [queryables."my:property"]  # optional: item properties clients can filter on
 type = "string"             # a JSON Schema fragment, one table per property
 title = "My property"
+```
+
+**The host can come from the environment.** `stacs` reads `STACS_HOST` when neither `--host`
+nor `host` in `[transport]` gives one, so a config can be shared by people who each reach the
+host their own way. A config that names a host is never overridden by the variable, and an
+empty `--host ""` is an error. Only the commands that write read it.
+
+```sh
+export STACS_HOST=user@stac-host.example.org
 ```
 
 Flags override the catalogue and transport settings. The asset rules can be added to by a
