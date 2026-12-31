@@ -161,7 +161,8 @@ an unreachable host.
 `verify` reports it orphaned, until `remove` takes it out. Publish the collection without
 the items and register it, then name them, one id a line, with no space around it. `remove` refuses the whole list if the
 published collection still links one of them, or links an item the API does not serve, since
-that could be one of them under another spelling. It never looks for orphans itself. It
+that could be one of them under another spelling. Both go by an item's id being its file name
+(What it assumes, below). It never looks for orphans itself. It
 removes them from the one collection in a single statement, all or none, then asks the API
 again and fails if one is still served. An id the API does not serve is skipped, so a
 second run is safe. `--dryrun` checks the ids and reaches the API and the host. To put an

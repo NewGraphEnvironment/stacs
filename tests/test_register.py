@@ -2567,6 +2567,26 @@ def test_remove_fails_when_the_database_counts_another_number(env, api, monkeypa
     assert r.rc == 1 and "removal of 2 item(s) failed" in r.err
 
 
+def test_an_unconfirmed_removal_says_the_items_may_be_gone(env, api, monkeypatch):
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("SSH_SILENT_SUCCESS", "1")
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1 and "the items may be gone" in r.err
+
+
+def test_a_feature_with_no_id_is_a_refusal_not_a_traceback(env, api, monkeypatch):
+    items = _items(2)
+    _in_sync(api, items)
+
+    def no_id(*a, **k):
+        raise KeyError("id")
+    monkeypatch.setattr(reg, "ids_registered", no_id)
+    r = _remove(env, api, ["a1"], items[:1])
+    assert r.rc == 1 and "could not read the ids the API serves" in r.err
+    assert r.writes == 0
+
+
 def test_a_failed_removal_says_it_is_all_or_nothing(env, api, monkeypatch):
     items = _items(3)
     _in_sync(api, items)

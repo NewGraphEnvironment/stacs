@@ -30,3 +30,5 @@ refreshes. `delete_item` with no collection also removes the id from whichever c
 `remove` reads no body that would show the reading wrong. A second reading per spelling was tried and
 review found five spellings it missed. Instead every published link must name an item the API
 serves: a link that does not could be a named item spelled another way, and the removal is refused.
+What is left is a link whose file name is itself another served id, in a catalogue whose ids are not
+its file names, which `register` refuses.

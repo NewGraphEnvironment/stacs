@@ -11,7 +11,7 @@ that the collection is served, including a global or shared one. It is made only
 queryable served differently from its declaration, never for one already served as
 declared, and another collection's queryable it changed fails the run.
 
-Writes go over ssh to the STAC host, which runs `pypgstac load` there: the database
+Writes go over ssh to the STAC host, which runs `pypgstac` there: the database
 password never leaves the host, and a STAC API without the transaction extension cannot
 be written through anyway. Each load first asks the host's connection which database it
 reached, and refuses anything but the one named. The host, database, environment file and launcher are all the
@@ -82,7 +82,7 @@ class RegisterError(Exception):
 
 @dataclass
 class Transport:
-    """How to reach pgstac: ssh to `host`, then `pypgstac load` there.
+    """How to reach pgstac: ssh to `host`, then `pypgstac` there.
 
     Every value is the caller's. `password_env` is the NAME of a variable the host's
     environment (usually `env_file`) defines, never a password: the remote script is
@@ -506,7 +506,9 @@ def _send(t: Transport, kind: str, payload: Path, lines: int, dryrun: bool, log,
     if f"{LOADED_MARK} {lines} {kind} {t.db}" not in out_lines:
         raise RegisterError(f"{what} on {t.host} exited 0 without confirming it "
                             f"{'loaded into' if removing is None else 'removed from'} "
-                            f"{t.db}; treat it as failed")
+                            f"{t.db}; treat it as failed"
+                            + ("" if removing is None else ", though the items may be "
+                               "gone; running this again is safe and says"))
     log(f"loaded   : {lines} {kind}" if removing is None else
         f"removed  : {removing} item(s)")
     log(f"reached  : {t.db}")
@@ -924,7 +926,7 @@ def _registered_ids(target) -> set[str]:
     try:
         return set(ids_registered(target.collection_id, target.api,
                                   page_size=target.page_size))
-    except (RuntimeError, ValueError) as e:
+    except (RuntimeError, ValueError, KeyError, TypeError) as e:
         raise RegisterError(f"could not read the ids the API serves: {e}") from e
 
 
@@ -952,7 +954,9 @@ def _remove(target, ids_file, dryrun, log) -> int:
         # An id is read from its link's file name, and nothing here reads a body to see that
         # it is right. So every published link must account for an item the API serves: one
         # that does not may be a named item under another spelling, and removing it would
-        # take out an item still published.
+        # take out an item still published. The one case left is a link whose file name is
+        # itself another served id, in a catalogue that breaks README's "an item's id is its
+        # file name", which `register` refuses.
         unread = sorted(published - registered)
         if unread:
             raise RegisterError(
