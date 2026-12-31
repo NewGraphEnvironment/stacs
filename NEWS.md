@@ -7,7 +7,7 @@ Versions track the package. A tag is a release consumers can pin with
 
 - New `stacs remove --ids-file FILE` takes withdrawn items out of the API: exactly the ids
   named, from the configured collection, once the published `collection.json` no longer
-  links them. It is one statement, all or none, and is checked by asking the API again. An
+  links them and every item it does link is registered. It is one statement, all or none, and is checked by asking the API again. An
   id already gone is skipped. `register` still deletes nothing (#26).
 
 ## 0.6.0

@@ -50,9 +50,9 @@ FAKE_PYPGSTAC = r"""#!/bin/bash
 # fake_pypgstac load <kind> <file> --method upsert
 # fake_pypgstac load_queryables <file> --collection_ids=<python list literal>
 # fake_pypgstac _db query_one 'SELECT current_database()'
-# fake_pypgstac _db query_one "SELECT count(pgstac.delete_item(...". The statement is kept in
+# fake_pypgstac _db query_one "WITH gone AS (DELETE ...". The statement is kept in
 # $SSH_LOG.removal.sql, which the stub API applies; the answer is how many ids it holds.
-if [ "$1" = "_db" ] && [ "${3#SELECT count(pgstac.delete_item(}" != "$3" ]; then
+if [ "$1" = "_db" ] && [ "${3#WITH gone AS (DELETE FROM pgstac.items }" != "$3" ]; then
   [ "$#" -eq 3 ] && [ "$2" = "query_one" ] || { echo "bad args: $*" >&2; exit 2; }
   echo "removal 1 db=${PGDATABASE:-} pw=${PGPASSWORD:+set}" >> "$SSH_LOG"
   [ "${FAKE_PYPGSTAC_REMOVE_RC:-0}" = 0 ] || exit "$FAKE_PYPGSTAC_REMOVE_RC"
@@ -119,7 +119,7 @@ class _StubAPI:
         self.filter_off = False  # stac-fastapi-pgstac with its filter extension disabled
         self.gets = []
         self.apply_removal = True
-        self.ignore_ids = False  # a search endpoint that does not filter on `ids`
+        self.fail_after_removal = False
 
     def sync(self):
         self._apply_removal()
@@ -137,6 +137,8 @@ class _StubAPI:
         coll, ids = _removal(sql.read_text())
         self.items = {k: d for k, d in self.items.items()
                       if not (d["id"] in ids and d["collection"] == coll)}
+        if self.fail_after_removal:
+            self.fail["/search"] = 503
 
     def _apply_queryables(self):
         """What pgstac does with a queryables load: the row passed in wins, so a global
@@ -177,10 +179,14 @@ class _StubAPI:
 
 def _removal(sql):
     """(collection, ids) of a removal statement, read back as Postgres would."""
-    m = re.fullmatch(r"SELECT count\(pgstac\.delete_item\(id, '((?:[^']|'')*)'\)\) FROM "
-                     r"jsonb_array_elements_text\('((?:[^']|'')*)'::jsonb\) AS t\(id\)", sql)
+    m = re.fullmatch(r"WITH gone AS \(DELETE FROM pgstac\.items WHERE collection = "
+                     r"'((?:[^']|'')*)' AND id IN \(SELECT jsonb_array_elements_text\("
+                     r"'((?:[^']|'')*)'::jsonb\)\) RETURNING 1\) "
+                     r"SELECT count\(\*\) / \(count\(\*\) = (\d+)\)::int FROM gone", sql)
     assert m, sql
-    return m[1].replace("''", "'"), json.loads(m[2].replace("''", "'"))
+    ids = json.loads(m[2].replace("''", "'"))
+    assert len(ids) == int(m[3]), sql
+    return m[1].replace("''", "'"), ids
 
 
 def _handler(api):
@@ -251,7 +257,7 @@ def _handler(api):
             api.searches.append(body)
             docs = [d for d in api.items.values()
                     if d.get("collection") in body.get("collections", [])]
-            if "ids" in body and not api.ignore_ids:
+            if "ids" in body:
                 docs = [d for d in docs if d["id"] in set(body["ids"])]
             docs.sort(key=lambda d: d["id"])
             limit = body.get("limit", 10)
@@ -2420,10 +2426,12 @@ def test_remove_compares_the_id_not_the_href(env, api):
 @pytest.mark.parametrize("item_id, href", [
     ("a(1)", "a%281%29.json"), ("é", "%C3%A9.json"), ("a+b", "a%2Bb.json"),
     ("a:b", "a%3Ab.json"), ("a%2Bb", "a%2Bb.json"), ("a b", "x/a%20b.json"),
-    ("a%20b", "a%20b.json"), ("a.b", "a.b.json")])
+    ("a%20b", "a%20b.json"), ("a.b", "a.b.json"),
+    ("a", "items%2Fa.json"), ("a b", "a+b.json"), ("a b", "a%2520b.json"),
+    ("scene-1", "scene-1_stac.json"), ("scene-1", "scene-1/item.json")])
 def test_remove_sees_a_link_however_its_href_spells_the_id(env, api, item_id, href):
-    """register reads only %20 out of an href, so its ids are not enough here: an id is
-    still published if any reading of the link is that id."""
+    """register decodes only %20 in an href and refuses a body of another id; remove reads
+    no body, so a link it cannot match to a served item refuses the removal."""
     items = [_item("keep"), _item(item_id)]
     _in_sync(api, items)
 
@@ -2432,18 +2440,33 @@ def test_remove_sees_a_link_however_its_href_spells_the_id(env, api, item_id, hr
         c["links"][1]["href"] = href
         (bucket / "collection.json").write_text(json.dumps(c))
     r = _remove(env, api, [item_id], items[:1] + [_item("placeholder")], before=relink)
-    assert r.rc == 1 and "still linked" in r.err, r.all
+    assert r.rc == 1 and ("still linked" in r.err or "another spelling" in r.err), r.all
     assert r.writes == 0 and len(api.items) == 2
 
 
-def test_remove_refuses_an_api_that_answers_with_an_id_it_was_not_asked_for(env, api):
-    """A search that ignores `ids` would otherwise choose what is removed."""
+def test_remove_refuses_while_a_published_item_is_not_registered(env, api):
+    items = _items(4)
+    _in_sync(api, items[1:])
+    r = _remove(env, api, ["a3"], items[:3])
+    assert r.rc == 1 and "1 published item link(s)" in r.err and "'a0'" in r.err
+    assert r.writes == 0 and len(api.items) == 3
+
+
+def test_remove_never_takes_an_id_that_was_not_named(env, api):
     items = _items(4)
     _in_sync(api, items)
-    api.ignore_ids = True
-    r = _remove(env, api, ["gone1", "gone2", "gone3", "gone4"], items[:1])
-    assert r.rc == 1 and "not asked for" in r.err
+    r = _remove(env, api, ["gone1", "gone2"], items[:1])
+    assert r.rc == 0 and "to remove  : 0" in r.out, r.all
     assert r.writes == 0 and len(api.items) == 4
+
+
+def test_a_failed_check_after_the_removal_says_the_items_are_gone(env, api, no_retry_sleep):
+    items = _items(3)
+    _in_sync(api, items)
+    api.fail_after_removal = True
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1 and "the database removed 1 item(s)" in r.err, r.all
+    assert "Run this again" in r.err
 
 
 @pytest.mark.parametrize("line", ["a1 ", " a1", "a1\t", "a1\u2028", "\u00a0a1"])

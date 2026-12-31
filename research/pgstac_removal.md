@@ -1,24 +1,32 @@
 # Removing named items from pgstac
 
-**Verified:** 2026-12-31 · **Issues:** #26 · **Produced by:** pypgstac 0.10.0 against a scratch
-pgstac 0.10.0 on PostgreSQL 17, two collections holding the same five ids; the SQL of pgstac 0.9.6 and
-0.10.0 read beside it
+**Verified:** 2026-12-31 · **Issues:** #26 · **Produced by:** `register.removal_sql`'s statement, through
+`pypgstac _db query_one`, on scratch databases of pgstac 0.9.6 and 0.10.0 (PostgreSQL 17, default
+settings), 6,000 items in one collection and the first 20 ids again in another
 
-`pgstac.delete_item(_id, _collection DEFAULT NULL)` deletes one item, the same in 0.9.6 and 0.10.0.
+`stacs remove` sends one `DELETE FROM pgstac.items` over the whole list, which answers how many it
+removed and divides by zero on any other number than was named.
 
-- **An id it does not hold raises** (`query returned no rows`): it deletes with `INTO STRICT`. So
-  `SELECT count(pgstac.delete_item(id, '<collection>')) FROM jsonb_array_elements_text('<ids>'::jsonb)
-  AS t(id)` removes every id or none. With one absent id among two, both collections were unchanged.
-- **Without a collection it removes the id from whichever collection holds it.** `removal_sql` always
-  names one. The same ids in the other collection stayed.
-- **`count()` of it is the number removed**, although it returns `void`: 3 for three ids.
-- `pypgstac _db query_one` runs it on the connection a load uses, which is in autocommit, so the one
-  statement is its own transaction. It passes no arguments, so a `%` in an id is not a placeholder.
+| | 0.9.6 | 0.10.0 |
+|---|---|---|
+| 178 ids, one of them absent | error, nothing removed | error, nothing removed |
+| 177 ids | 0.8 s | 0.4 s |
+| 3,000 ids | 0.7 s | 0.4 s |
+| the other collection's 20 items | untouched | untouched |
 
-`stacs remove` was then run whole against that database, with a stand-in for ssh and an API answering
-from `pgstac.search`: a list holding a still published id was refused, a dryrun changed nothing, three
-ids left (one with a space, `'`, `%` and `"`, one outside ASCII), a second run found nothing to do, and
-an orphan it was not given stayed.
+**Not `pgstac.delete_item`, one call per id.** It is all or none too, since an absent id raises (`INTO
+STRICT`), but it is a DELETE per item. pgstac 0.9.6 refreshes its partition views on every statement
+that deletes from `items`, and in one transaction the locks pile up: a review of the first version
+measured 1,000 ids at 10.8 s, with a search waiting 7.8 s behind it, and `out of shared memory` from
+1,300. 0.10.0 is not affected, at 0.5 s for 3,000. By its SQL, 0.9.12 is the first without those
+refreshes. `delete_item` with no collection also removes the id from whichever collection holds it.
 
-The statement is one argument to the host's launcher, and Linux caps an argument at 128 KiB, so stacs
-refuses one over 100,000 characters rather than splitting it, which would lose all or none.
+- `pypgstac _db query_one` runs the statement on the connection a load uses, which is in autocommit, so
+  it is its own transaction. It passes no arguments, so a `%` in an id is not a placeholder.
+- The statement is one argument to the host's launcher, and Linux caps an argument at 128 KiB, so stacs
+  refuses one over 100,000 characters rather than splitting it, which would lose all or none.
+
+**What counts as still published.** An id is read from its link's file name with only `%20` decoded, and
+`remove` reads no body that would show the reading wrong. A second reading per spelling was tried and
+review found five spellings it missed. Instead every published link must name an item the API
+serves: a link that does not could be a named item spelled another way, and the removal is refused.

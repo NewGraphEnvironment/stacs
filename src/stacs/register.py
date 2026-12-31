@@ -41,7 +41,6 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import unquote
 
 from stacs import receipt
 from stacs.catalogue import (_read_url, collection_item_links, fetch_bodies, fetch_key,
@@ -50,7 +49,8 @@ from stacs.queryables import (QueryablesError, fragment_digest, parse_queryables
                               queryables_diff, queryables_document)
 from stacs.validate import audit_items, parse_asset_keys
 from stacs.verify import (PAGE_SIZE, bodies_registered, bodies_serving, collection_state,
-                          collections_listed, content_diff, items_serving,
+                          collections_listed, content_diff, ids_registered,
+                          items_serving,
                           queryables_served)
 
 MODES = ("verify", "drift", "all", "ids")
@@ -234,10 +234,12 @@ def ndjson_write(paths, out, expect_collection: str | None = None) -> int:
 def removal_sql(collection_id: str, ids) -> str:
     """One statement that removes exactly these items from one collection, or none.
 
-    `pgstac.delete_item` raises on an id the collection does not hold, and the statement is
-    one transaction, so an id that vanished since it was looked up removes nothing. It
-    returns how many it removed. Always given the collection: without it pgstac removes the
-    id from whichever collection holds it.
+    It answers how many it removed. Any other number than was named divides by zero, which
+    rolls the statement back, so an id that vanished since it was looked up removes nothing.
+
+    A single DELETE rather than `pgstac.delete_item` per id: pgstac before 0.9.12 refreshes
+    its partition views on every statement that deletes, and in one transaction those locks
+    pile up until it fails, above about 1,100 ids (`research/pgstac_removal.md`).
 
     The ids travel as a JSON array in one SQL literal: `json.dumps` escapes everything but
     ASCII, and only `'` is left for SQL to misread (pgstac needs
@@ -245,9 +247,9 @@ def removal_sql(collection_id: str, ids) -> str:
 
     Examples:
         >>> print(removal_sql("my-collection", ["a"]))
-        SELECT count(pgstac.delete_item(id, 'my-collection')) FROM jsonb_array_elements_text('["a"]'::jsonb) AS t(id)
+        WITH gone AS (DELETE FROM pgstac.items WHERE collection = 'my-collection' AND id IN (SELECT jsonb_array_elements_text('["a"]'::jsonb)) RETURNING 1) SELECT count(*) / (count(*) = 1)::int FROM gone
     """
-    ids = list(ids)
+    ids = sorted(set(ids))
     if not ids:
         raise ValueError("no ids to remove")
     if not isinstance(collection_id, str) or not collection_id.strip():
@@ -255,8 +257,10 @@ def removal_sql(collection_id: str, ids) -> str:
 
     def literal(s):
         return "'" + s.replace("'", "''") + "'"
-    return (f"SELECT count(pgstac.delete_item(id, {literal(collection_id)})) "
-            f"FROM jsonb_array_elements_text({literal(json.dumps(ids))}::jsonb) AS t(id)")
+    return (f"WITH gone AS (DELETE FROM pgstac.items WHERE collection = "
+            f"{literal(collection_id)} AND id IN (SELECT jsonb_array_elements_text("
+            f"{literal(json.dumps(ids))}::jsonb)) RETURNING 1) "
+            f"SELECT count(*) / (count(*) = {len(ids)})::int FROM gone")
 
 
 def remote_script(t: Transport, kind: str, expected: int,
@@ -901,8 +905,8 @@ def _run(target, mode, ids_file, dryrun, out_dir, log, warn) -> int:
 def remove(target: Target, ids_file, dryrun: bool = False, log=print, warn=None) -> int:
     """Take the items named in `ids_file` out of the API. Returns the exit status.
 
-    For items a catalogue has withdrawn: publish the collection without them first, then
-    name them here. An id the published collection still links is refused, whatever the
+    For items a catalogue has withdrawn: publish the collection without them and register
+    it first, then name them here. An id the published collection still links is refused, whatever the
     file says, because the next `register` would put it back and `verify` would call it
     missing until then. An id the API does not serve is reported and skipped, so running
     this twice is safe. Every refusal comes before the write; `dryrun` stops just short
@@ -916,34 +920,12 @@ def remove(target: Target, ids_file, dryrun: bool = False, log=print, warn=None)
         return 1
 
 
-def _serving(target, ids) -> list[str]:
-    """Which of `ids` the API serves in this collection, and never anything else: what it
-    answers with is what gets removed, so an answer holding another id is refused."""
+def _registered_ids(target) -> set[str]:
     try:
-        got = set(bodies_serving(ids, target.collection_id, target.api,
-                                 chunk=target.chunk))
+        return set(ids_registered(target.collection_id, target.api,
+                                  page_size=target.page_size))
     except (RuntimeError, ValueError) as e:
-        raise RegisterError(f"could not ask the API which ids it serves: {e}") from e
-    extra = sorted(got - set(ids))
-    if extra:
-        raise RegisterError(f"the API answered with {len(extra)} id(s) it was not asked "
-                            f"for, e.g. {extra[:3]}: its search does not filter on ids")
-    return sorted(got)
-
-
-def _linked_ids(links) -> set[str]:
-    """Every id a published link could mean.
-
-    `collection_item_links` decodes `%20` and nothing else (`_href_to_id` says why), and
-    `register` then refuses a body whose own id is another. `remove` reads no body, so it
-    takes each reading of the file name: as written, as that reads it, and fully decoded.
-    A reading too many refuses a removal; one too few removes a published item.
-    """
-    out = set()
-    for item_id, href in links:
-        stem = href.rsplit("/", 1)[-1].removesuffix(".json")
-        out |= {item_id, stem, unquote(stem)}
-    return out
+        raise RegisterError(f"could not read the ids the API serves: {e}") from e
 
 
 def _remove(target, ids_file, dryrun, log) -> int:
@@ -958,15 +940,27 @@ def _remove(target, ids_file, dryrun, log) -> int:
         work = Path(work)
         links = _published_links(target, work / "collection.json", log)
         log(f"published  : {len(links)}")
-        linked = sorted(set(ids) & _linked_ids(links))
+        published = {i for i, _ in links}
+        linked = sorted(set(ids) & published)
         if linked:
             raise RegisterError(
                 f"{len(linked)} of the {len(ids)} id(s) are still linked by the published "
                 f"collection, e.g. {linked[:3]}. Publish it without them first; nothing "
                 f"removed")
         _api_probe(target)
-        served = _serving(target, ids)
-        absent = sorted(set(ids) - set(served))
+        registered = _registered_ids(target)
+        # An id is read from its link's file name, and nothing here reads a body to see that
+        # it is right. So every published link must account for an item the API serves: one
+        # that does not may be a named item under another spelling, and removing it would
+        # take out an item still published.
+        unread = sorted(published - registered)
+        if unread:
+            raise RegisterError(
+                f"{len(unread)} published item link(s) name an id the API does not serve, "
+                f"e.g. {unread[:3]}, so a named item may still be published under another "
+                f"spelling. Register the collection first; nothing removed")
+        served = sorted(set(ids) & registered)
+        absent = sorted(set(ids) - registered)
         if absent:
             log(f"not served : {len(absent)}, skipped, e.g. {absent[:3]}")
         log(f"to remove  : {len(served)}")
@@ -985,7 +979,12 @@ def _remove(target, ids_file, dryrun, log) -> int:
                          removing=len(served))
             if not sent:
                 return 0
-            left = _serving(target, served)
+            try:
+                left = sorted(set(served) & _registered_ids(target))
+            except RegisterError as e:
+                raise RegisterError(f"the database removed {len(served)} item(s), and "
+                                    f"checking that afterwards failed: {e}. Run this again "
+                                    f"to check") from e
             if left:
                 raise RegisterError(f"after removing, {len(left)} id(s) are still served "
                                     f"by {target.collection_id}, e.g. {left[:3]}")

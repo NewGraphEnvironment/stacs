@@ -138,12 +138,12 @@ find build/items -name '*.json' ! -name collection.json \
 `load` checks every item against the declared collection and asset rules before sending,
 and refuses an id that appears twice; it exits 1 if there was nothing to load.
 
-`--dryrun` writes nothing, and it still reaches the host, and for `register` the API too.
-`register` asks the API for one item of the collection, and both commands run
+`--dryrun` writes nothing, and it still reaches the host, and for `register` and `remove` the API too.
+Those two ask the API for one item of the collection, and all three commands run
 `ssh <host> true`, so a dryrun that passes means they answered, and one that cannot reach
 them exits 1. It then stops: `all` and `ids` before
 fetching any item body, `drift` after comparing every body with the API but before the
-asset audit, `load` after its checks. None of them runs the script on the host, so the env
+asset audit, `load` after its checks, `remove` after looking up the ids. None of them runs the script on the host, so the env
 file, pypgstac and the database check are first exercised by a real load. When `verify`
 reports the collection `same`, `stacs load collection` with a downloaded copy of the
 published `collection.json` is the smallest real load: it upserts the body the database
@@ -159,8 +159,9 @@ an unreachable host.
 
 `register` deletes nothing, so an item the catalogue has withdrawn stays in the API, and
 `verify` reports it orphaned, until `remove` takes it out. Publish the collection without
-the items first, then name them, one id a line, with no space around it. `remove` refuses the whole list if the
-published collection still links one of them, and never looks for orphans itself. It
+the items and register it, then name them, one id a line, with no space around it. `remove` refuses the whole list if the
+published collection still links one of them, or links an item the API does not serve, since
+that could be one of them under another spelling. It never looks for orphans itself. It
 removes them from the one collection in a single statement, all or none, then asks the API
 again and fails if one is still served. An id the API does not serve is skipped, so a
 second run is safe. `--dryrun` checks the ids and reaches the API and the host. To put an
