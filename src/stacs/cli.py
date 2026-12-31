@@ -2,6 +2,7 @@
 
     stacs verify   --config stacs.toml [--out-dir DIR]
     stacs register --config stacs.toml --mode drift|all|ids [--ids-file F] [--dryrun]
+    stacs remove   --config stacs.toml --ids-file F [--dryrun]
     stacs load collection --config stacs.toml FILE [--dryrun]           # first
     stacs load items      --config stacs.toml [--dryrun] < paths
     stacs audit    [--config stacs.toml] (--dir DIR | paths on stdin) [--expect N]

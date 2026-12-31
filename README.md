@@ -110,8 +110,8 @@ row, so `register` reads every other collection's definition of it just before t
 and again after it, whatever happened in between, and fails if one was lost or changed. The host needs pypgstac 0.9.6 or later.
 
 **No setting is a secret.** Writes go over ssh to the STAC host, which runs
-`pypgstac load --method upsert` there; the database password stays on the host and is
-named (`password_env`), never given. Each load first asks that connection which database
+`pypgstac` there: `load --method upsert`, or for `remove` one delete statement. The database password stays on the host and is
+named (`password_env`), never given. Each write first asks that connection which database
 it reached and refuses anything but `db`. The config refuses unknown keys, so a `password`
 line is an error rather than a silently ignored secret.
 
@@ -159,7 +159,7 @@ an unreachable host.
 
 `register` deletes nothing, so an item the catalogue has withdrawn stays in the API, and
 `verify` reports it orphaned, until `remove` takes it out. Publish the collection without
-the items first, then name them, one id a line. `remove` refuses the whole list if the
+the items first, then name them, one id a line, with no space around it. `remove` refuses the whole list if the
 published collection still links one of them, and never looks for orphans itself. It
 removes them from the one collection in a single statement, all or none, then asks the API
 again and fails if one is still served. An id the API does not serve is skipped, so a

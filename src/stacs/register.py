@@ -41,6 +41,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote
 
 from stacs import receipt
 from stacs.catalogue import (_read_url, collection_item_links, fetch_bodies, fetch_key,
@@ -528,6 +529,30 @@ def _read_ids_file(path) -> list[str]:
     return ids
 
 
+def _read_removal_file(path) -> list[str]:
+    """The ids to remove, one a line, exactly as written.
+
+    `_read_ids_file` trims each line and splits as `str.splitlines` does, at U+2028 and
+    others. A trimmed or cut id is another id: `register` refuses one it does not know, but
+    `remove` would act on it where the API serves it. So only a newline ends a line, and
+    space around an id is refused rather than trimmed.
+    """
+    p = Path(path)
+    if not p.is_file() or p.stat().st_size == 0:
+        raise RegisterError(f"ids file missing or empty: {path}")
+    # utf-8-sig: a byte order mark would otherwise be part of the first id.
+    text = p.read_bytes().decode("utf-8-sig")
+    ids = sorted({line for line in (raw.removesuffix("\r") for raw in text.split("\n"))
+                  if line.strip()})
+    if not ids:
+        raise RegisterError(f"no ids in {path}")
+    padded = [i for i in ids if i != i.strip()]
+    if padded:
+        raise RegisterError(f"{len(padded)} line(s) in {path} have space around the id, "
+                            f"e.g. {padded[:3]}")
+    return ids
+
+
 def describe_rules(target: Target) -> str:
     """The asset rules a target applies, as a register run reports them.
 
@@ -892,11 +917,33 @@ def remove(target: Target, ids_file, dryrun: bool = False, log=print, warn=None)
 
 
 def _serving(target, ids) -> list[str]:
+    """Which of `ids` the API serves in this collection, and never anything else: what it
+    answers with is what gets removed, so an answer holding another id is refused."""
     try:
-        return sorted(bodies_serving(ids, target.collection_id, target.api,
-                                     chunk=target.chunk))
+        got = set(bodies_serving(ids, target.collection_id, target.api,
+                                 chunk=target.chunk))
     except (RuntimeError, ValueError) as e:
         raise RegisterError(f"could not ask the API which ids it serves: {e}") from e
+    extra = sorted(got - set(ids))
+    if extra:
+        raise RegisterError(f"the API answered with {len(extra)} id(s) it was not asked "
+                            f"for, e.g. {extra[:3]}: its search does not filter on ids")
+    return sorted(got)
+
+
+def _linked_ids(links) -> set[str]:
+    """Every id a published link could mean.
+
+    `collection_item_links` decodes `%20` and nothing else (`_href_to_id` says why), and
+    `register` then refuses a body whose own id is another. `remove` reads no body, so it
+    takes each reading of the file name: as written, as that reads it, and fully decoded.
+    A reading too many refuses a removal; one too few removes a published item.
+    """
+    out = set()
+    for item_id, href in links:
+        stem = href.rsplit("/", 1)[-1].removesuffix(".json")
+        out |= {item_id, stem, unquote(stem)}
+    return out
 
 
 def _remove(target, ids_file, dryrun, log) -> int:
@@ -904,14 +951,14 @@ def _remove(target, ids_file, dryrun, log) -> int:
     if target.transport is None:
         raise RegisterError("remove writes, and no transport is configured")
     target.transport.check()
-    ids = _read_ids_file(ids_file)
+    ids = _read_removal_file(ids_file)
     log(f"collection : {target.collection_id}")
     log(f"named      : {len(ids)}")
     with tempfile.TemporaryDirectory(prefix="stacs.") as work:
         work = Path(work)
         links = _published_links(target, work / "collection.json", log)
         log(f"published  : {len(links)}")
-        linked = sorted(set(ids) & {i for i, _ in links})
+        linked = sorted(set(ids) & _linked_ids(links))
         if linked:
             raise RegisterError(
                 f"{len(linked)} of the {len(ids)} id(s) are still linked by the published "

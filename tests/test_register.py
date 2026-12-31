@@ -119,6 +119,7 @@ class _StubAPI:
         self.filter_off = False  # stac-fastapi-pgstac with its filter extension disabled
         self.gets = []
         self.apply_removal = True
+        self.ignore_ids = False  # a search endpoint that does not filter on `ids`
 
     def sync(self):
         self._apply_removal()
@@ -250,7 +251,7 @@ def _handler(api):
             api.searches.append(body)
             docs = [d for d in api.items.values()
                     if d.get("collection") in body.get("collections", [])]
-            if "ids" in body:
+            if "ids" in body and not api.ignore_ids:
                 docs = [d for d in docs if d["id"] in set(body["ids"])]
             docs.sort(key=lambda d: d["id"])
             limit = body.get("limit", 10)
@@ -2346,11 +2347,11 @@ def test_an_http_catalogue_with_relative_item_links_still_verifies(env, api, htt
 # =============================================================================
 
 def _remove(tmp_path, api, ids, published, dryrun=False, collection_id=COLL, transport=True,
-            text=None, **target):
+            text=None, before=None, **target):
     """`remove` with `ids` in the file, over a published collection linking `published`."""
-    bucket = _publish(tmp_path, published, collection_id)
+    bucket = _publish(tmp_path, published, collection_id, before)
     f = tmp_path / "ids.txt"
-    f.write_text("".join(f"{i}\n" for i in ids) if text is None else text)
+    f.write_bytes(("".join(f"{i}\n" for i in ids) if text is None else text).encode())
     api.load_log = tmp_path / "loads.log"
     out, err = [], []
     t = reg.Target(api=target.pop("api_url", api.url),
@@ -2414,6 +2415,61 @@ def test_remove_compares_the_id_not_the_href(env, api):
     r = _remove(env, api, ["a b"], items)
     assert r.rc == 1 and "still linked" in r.err
     assert r.writes == 0
+
+
+@pytest.mark.parametrize("item_id, href", [
+    ("a(1)", "a%281%29.json"), ("é", "%C3%A9.json"), ("a+b", "a%2Bb.json"),
+    ("a:b", "a%3Ab.json"), ("a%2Bb", "a%2Bb.json"), ("a b", "x/a%20b.json"),
+    ("a%20b", "a%20b.json"), ("a.b", "a.b.json")])
+def test_remove_sees_a_link_however_its_href_spells_the_id(env, api, item_id, href):
+    """register reads only %20 out of an href, so its ids are not enough here: an id is
+    still published if any reading of the link is that id."""
+    items = [_item("keep"), _item(item_id)]
+    _in_sync(api, items)
+
+    def relink(bucket):
+        c = json.loads((bucket / "collection.json").read_text())
+        c["links"][1]["href"] = href
+        (bucket / "collection.json").write_text(json.dumps(c))
+    r = _remove(env, api, [item_id], items[:1] + [_item("placeholder")], before=relink)
+    assert r.rc == 1 and "still linked" in r.err, r.all
+    assert r.writes == 0 and len(api.items) == 2
+
+
+def test_remove_refuses_an_api_that_answers_with_an_id_it_was_not_asked_for(env, api):
+    """A search that ignores `ids` would otherwise choose what is removed."""
+    items = _items(4)
+    _in_sync(api, items)
+    api.ignore_ids = True
+    r = _remove(env, api, ["gone1", "gone2", "gone3", "gone4"], items[:1])
+    assert r.rc == 1 and "not asked for" in r.err
+    assert r.writes == 0 and len(api.items) == 4
+
+
+@pytest.mark.parametrize("line", ["a1 ", " a1", "a1\t", "a1\u2028", "\u00a0a1"])
+def test_remove_refuses_a_line_with_space_around_the_id(env, api, line):
+    """Trimmed, it could name another item than the one on the line."""
+    items = _items(3)
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text=f"a2\n{line}\n")
+    assert r.rc == 1 and "space around" in r.err
+    assert r.writes == 0 and len(api.items) == 3
+
+
+def test_remove_reads_only_a_newline_as_the_end_of_an_id(env, api):
+    items = _items(3) + [_item("a1\u2028a2")]
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text="a1\u2028a2\r\n\n")
+    assert r.rc == 0, r.all
+    assert sorted(api.items) == ["a0", "a1", "a2"]
+
+
+def test_a_byte_order_mark_is_not_part_of_the_first_id(env, api):
+    items = _items(3)
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text="\ufeffa1\na2\n")
+    assert r.rc == 0, r.all
+    assert list(api.items) == ["a0"]
 
 
 def test_remove_refuses_a_collection_that_is_not_the_published_one(env, api):
