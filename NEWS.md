@@ -3,6 +3,14 @@
 Versions track the package. A tag is a release consumers can pin with
 `tag = "vX.Y.Z"` in `[tool.uv.sources]`; `pyproject.toml` carries the same version.
 
+## Unreleased
+
+- `register`, `load` and `remove` read the STAC host from the `STACS_HOST` environment
+  variable when neither `--host` nor `host` in `[transport]` gives one, so a shared config
+  need not name it. A config that names a host is never overridden by the variable. A blank
+  `host` in the config counts as not given; a blank `--host` is an error, now also when it
+  is only spaces (#28).
+
 ## 0.7.0
 
 - New `stacs remove --ids-file FILE` takes withdrawn items out of the API: exactly the ids
