@@ -2,6 +2,7 @@
 
     stacs verify   --config stacs.toml [--out-dir DIR]
     stacs register --config stacs.toml --mode drift|all|ids [--ids-file F] [--dryrun]
+    stacs remove   --config stacs.toml --ids-file F [--dryrun]
     stacs load collection --config stacs.toml FILE [--dryrun]           # first
     stacs load items      --config stacs.toml [--dryrun] < paths
     stacs audit    [--config stacs.toml] (--dir DIR | paths on stdin) [--expect N]
@@ -22,7 +23,7 @@ from pathlib import Path
 
 from stacs import __version__
 from stacs.queryables import QueryablesError, parse_queryables
-from stacs.register import MODES, RegisterError, Target, Transport, load, run
+from stacs.register import MODES, RegisterError, Target, Transport, load, remove, run
 from stacs.validate import audit_items, item_paths_in_dir, parse_asset_keys, validate_items
 
 # Every key the config may carry, by table. Anything else is refused, which is also what
@@ -154,7 +155,8 @@ def build_transport(args, cfg: dict) -> Transport:
 
 
 def build_target(args, cfg: dict, needs_transport: bool) -> Target:
-    require, forbid = merge_asset_rules(cfg, args.require_asset, args.forbid_asset)
+    require, forbid = merge_asset_rules(cfg, getattr(args, "require_asset", None),
+                                       getattr(args, "forbid_asset", None))
     receipts = merge_receipt_rule(cfg, getattr(args, "require_receipt", False))
     try:
         queryables = parse_queryables(cfg.get("queryables"))
@@ -203,6 +205,11 @@ def cmd_register(args, cfg) -> int:
         raise ConfigError(f"--ids-file applies only to --mode ids, not {args.mode}")
     target = build_target(args, cfg, needs_transport=True)
     return run(target, args.mode, ids_file=args.ids_file, dryrun=args.dryrun)
+
+
+def cmd_remove(args, cfg) -> int:
+    return remove(build_target(args, cfg, needs_transport=True), args.ids_file,
+                  dryrun=args.dryrun)
 
 
 def cmd_load(args, cfg) -> int:
@@ -340,6 +347,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="probe the API and the host (read-only), then stop before "
                         "the fetch (all, ids) or the audit (drift); writes nothing")
     p.set_defaults(fn=cmd_register)
+
+    p = with_config(sub.add_parser("remove", help="take named items out of the API, once "
+                                   "the published collection no longer links them"))
+    _catalogue_flags(p)
+    _transport_flags(p)
+    p.add_argument("--ids-file", required=True, help="the items to remove: one id per line")
+    p.add_argument("--dryrun", action="store_true",
+                   help="check the ids and probe the API and the host (read-only); "
+                        "removes nothing")
+    p.set_defaults(fn=cmd_remove)
 
     p = sub.add_parser("load", help="upsert JSON files built locally")
     lsub = p.add_subparsers(dest="kind", required=True)
