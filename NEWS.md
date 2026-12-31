@@ -3,7 +3,7 @@
 Versions track the package. A tag is a release consumers can pin with
 `tag = "vX.Y.Z"` in `[tool.uv.sources]`; `pyproject.toml` carries the same version.
 
-## Unreleased
+## 0.8.0
 
 - `register`, `load` and `remove` read the STAC host from the `STACS_HOST` environment
   variable when neither `--host` nor `host` in `[transport]` gives one, so a shared config
