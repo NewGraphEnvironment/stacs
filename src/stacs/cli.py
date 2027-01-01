@@ -2,6 +2,7 @@
 
     stacs verify   --config stacs.toml [--out-dir DIR]
     stacs register --config stacs.toml --mode drift|all|ids [--ids-file F] [--dryrun]
+    stacs remove   --config stacs.toml --ids-file F [--dryrun]
     stacs load collection --config stacs.toml FILE [--dryrun]           # first
     stacs load items      --config stacs.toml [--dryrun] < paths
     stacs audit    [--config stacs.toml] (--dir DIR | paths on stdin) [--expect N]
@@ -12,17 +13,21 @@ flags override them -- except the asset rules, which a flag may ADD to and never
 loosen: a catalogue's declared rules are what stop a half-done rename from loading, and
 an override that removed them would reopen exactly that. No setting is a secret; the
 database password stays on the STAC host and is named, not given (`password_env`).
+
+The STAC host may also come from the environment: `STACS_HOST` is read when neither
+`--host` nor `[transport] host` gives one.
 """
 
 import argparse
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
 
 from stacs import __version__
 from stacs.queryables import QueryablesError, parse_queryables
-from stacs.register import MODES, RegisterError, Target, Transport, load, run
+from stacs.register import MODES, RegisterError, Target, Transport, load, remove, run
 from stacs.validate import audit_items, item_paths_in_dir, parse_asset_keys, validate_items
 
 # Every key the config may carry, by table. Anything else is refused, which is also what
@@ -36,6 +41,9 @@ CONFIG_KEYS = {
     "tuning": {"page_size", "chunk", "fetch_workers"},
     "queryables": None,
 }
+
+# Where the ssh target is looked for last, so a config can be shared without naming one.
+HOST_ENV = "STACS_HOST"
 
 
 class ConfigError(Exception):
@@ -133,15 +141,27 @@ def _pick(flag, cfg: dict, table: str, key: str, name: str, required=True):
     return value
 
 
+def _blank(value) -> bool:
+    """Not given: missing or only whitespace. A value of another type is not blank, so
+    `host = 0` is refused by `Transport.check` rather than read as no host."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def build_transport(args, cfg: dict) -> Transport:
     t = dict(cfg.get("transport", {}))
     if args.host is not None:
+        # Even an empty one: `--host "$X"` with X unset is a mistake to report, not a
+        # request for the config's host or the environment's.
         t["host"] = args.host
+    elif _blank(t.get("host")):
+        t["host"] = os.environ.get(HOST_ENV)
     if args.db is not None:
         t["db"] = args.db
-    for key in ("host", "db"):
-        if not t.get(key):
-            raise ConfigError(f"--{key} is required (flag, or {key} in [transport])")
+    if _blank(t["host"]):
+        raise ConfigError(f"--host is required (flag, host in [transport], or the "
+                          f"{HOST_ENV} environment variable)")
+    if not t.get("db"):
+        raise ConfigError("--db is required (flag, or db in [transport])")
     if "pypgstac" in t and isinstance(t["pypgstac"], str):
         raise ConfigError("[transport] pypgstac must be a list, e.g. "
                           "[\"uv\", \"run\", \"pypgstac\"]")
@@ -154,7 +174,8 @@ def build_transport(args, cfg: dict) -> Transport:
 
 
 def build_target(args, cfg: dict, needs_transport: bool) -> Target:
-    require, forbid = merge_asset_rules(cfg, args.require_asset, args.forbid_asset)
+    require, forbid = merge_asset_rules(cfg, getattr(args, "require_asset", None),
+                                       getattr(args, "forbid_asset", None))
     receipts = merge_receipt_rule(cfg, getattr(args, "require_receipt", False))
     try:
         queryables = parse_queryables(cfg.get("queryables"))
@@ -203,6 +224,11 @@ def cmd_register(args, cfg) -> int:
         raise ConfigError(f"--ids-file applies only to --mode ids, not {args.mode}")
     target = build_target(args, cfg, needs_transport=True)
     return run(target, args.mode, ids_file=args.ids_file, dryrun=args.dryrun)
+
+
+def cmd_remove(args, cfg) -> int:
+    return remove(build_target(args, cfg, needs_transport=True), args.ids_file,
+                  dryrun=args.dryrun)
 
 
 def cmd_load(args, cfg) -> int:
@@ -292,7 +318,8 @@ def _catalogue_flags(p):
 
 
 def _transport_flags(p):
-    p.add_argument("--host", help="ssh target for the STAC host")
+    p.add_argument("--host", help=f"ssh target for the STAC host (default: host in "
+                                   f"[transport], then ${HOST_ENV})")
     p.add_argument("--db", help="pgstac database name")
 
 
@@ -340,6 +367,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="probe the API and the host (read-only), then stop before "
                         "the fetch (all, ids) or the audit (drift); writes nothing")
     p.set_defaults(fn=cmd_register)
+
+    p = with_config(sub.add_parser("remove", help="take named items out of the API, once "
+                                   "the published collection no longer links them"))
+    _catalogue_flags(p)
+    _transport_flags(p)
+    p.add_argument("--ids-file", required=True, help="the items to remove: one id per line")
+    p.add_argument("--dryrun", action="store_true",
+                   help="check the ids and probe the API and the host (read-only); "
+                        "removes nothing")
+    p.set_defaults(fn=cmd_remove)
 
     p = sub.add_parser("load", help="upsert JSON files built locally")
     lsub = p.add_subparsers(dest="kind", required=True)

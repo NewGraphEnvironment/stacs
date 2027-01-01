@@ -18,6 +18,7 @@ How it runs offline:
 import ast
 import json
 import os
+import re
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +50,18 @@ FAKE_PYPGSTAC = r"""#!/bin/bash
 # fake_pypgstac load <kind> <file> --method upsert
 # fake_pypgstac load_queryables <file> --collection_ids=<python list literal>
 # fake_pypgstac _db query_one 'SELECT current_database()'
+# fake_pypgstac _db query_one "WITH gone AS (DELETE ...". The statement is kept in
+# $SSH_LOG.removal.sql, which the stub API applies; the answer is how many ids it holds.
+if [ "$1" = "_db" ] && [ "${3#WITH gone AS (DELETE FROM pgstac.items }" != "$3" ]; then
+  [ "$#" -eq 3 ] && [ "$2" = "query_one" ] || { echo "bad args: $*" >&2; exit 2; }
+  echo "removal 1 db=${PGDATABASE:-} pw=${PGPASSWORD:+set}" >> "$SSH_LOG"
+  [ "${FAKE_PYPGSTAC_REMOVE_RC:-0}" = 0 ] || exit "$FAKE_PYPGSTAC_REMOVE_RC"
+  printf '%s' "$3" > "$SSH_LOG.removal.sql"
+  if [ -n "${FAKE_PYPGSTAC_REMOVED+x}" ]; then echo "$FAKE_PYPGSTAC_REMOVED"; exit 0; fi
+  python3 -c 'import json,re,sys
+print(len(json.loads(re.search(r"\x27(\[.*\])\x27::jsonb", sys.argv[1]).group(1).replace("\x27\x27", "\x27"))))' "$3"
+  exit
+fi
 if [ "$1" = "_db" ]; then
   [ "$#" -eq 3 ] && [ "$2" = "query_one" ] && [ "$3" = "SELECT current_database()" ] \
     || { echo "bad args: $*" >&2; exit 2; }
@@ -105,13 +118,27 @@ class _StubAPI:
         self.queryables_applied = 0
         self.filter_off = False  # stac-fastapi-pgstac with its filter extension disabled
         self.gets = []
+        self.apply_removal = True
+        self.fail_after_removal = False
 
     def sync(self):
+        self._apply_removal()
         if self.on_load and self.load_log and self.load_log.exists() and \
                 "collections" in self.load_log.read_text():
             fn, self.on_load = self.on_load, None
             fn(self)
         self._apply_queryables()
+
+    def _apply_removal(self):
+        """What pgstac does with the statement: the items named leave the one collection."""
+        sql = Path(f"{self.load_log}.removal.sql") if self.load_log else None
+        if not (self.apply_removal and sql and sql.exists()):
+            return
+        coll, ids = _removal(sql.read_text())
+        self.items = {k: d for k, d in self.items.items()
+                      if not (d["id"] in ids and d["collection"] == coll)}
+        if self.fail_after_removal:
+            self.fail["/search"] = 503
 
     def _apply_queryables(self):
         """What pgstac does with a queryables load: the row passed in wins, so a global
@@ -148,6 +175,18 @@ class _StubAPI:
         if self.filter_off or cid not in self.collection_ids():
             return None
         return {**self.global_queryables, **self.queryables.get(cid, {})}
+
+
+def _removal(sql):
+    """(collection, ids) of a removal statement, read back as Postgres would."""
+    m = re.fullmatch(r"WITH gone AS \(DELETE FROM pgstac\.items WHERE collection = "
+                     r"'((?:[^']|'')*)' AND id IN \(SELECT jsonb_array_elements_text\("
+                     r"'((?:[^']|'')*)'::jsonb\)\) RETURNING 1\) "
+                     r"SELECT count\(\*\) / \(count\(\*\) = (\d+)\)::int FROM gone", sql)
+    assert m, sql
+    ids = json.loads(m[2].replace("''", "'"))
+    assert len(ids) == int(m[3]), sql
+    return m[1].replace("''", "'"), ids
 
 
 def _handler(api):
@@ -262,7 +301,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("SSH_CMDS", str(tmp_path / "ssh_cmds.log"))
     for k in ("SSH_PROBE_RC", "SSH_TRUNCATE", "SSH_SILENT_SUCCESS", "FAKE_PYPGSTAC_RC",
               "FAKE_PYPGSTAC_SAY", "FAKE_PYPGSTAC_QUERYABLES_RC", "FAKE_PYPGSTAC_DB",
-              "FAKE_PYPGSTAC_DB_RC"):
+              "FAKE_PYPGSTAC_DB_RC", "FAKE_PYPGSTAC_REMOVE_RC", "FAKE_PYPGSTAC_REMOVED"):
         monkeypatch.delenv(k, raising=False)
     # Set for every test, so a test aimed at something else cannot pass because the
     # password check refused first.
@@ -2307,3 +2346,340 @@ def test_an_http_catalogue_with_relative_item_links_still_verifies(env, api, htt
     r = _run(env, "verify", api.url, items=items, transport=None,
              before=_relative_links, bucket_url=http_bucket)
     assert r.rc == 0, r.all
+
+
+# =============================================================================
+# remove: named items, one collection, all or nothing
+# =============================================================================
+
+def _remove(tmp_path, api, ids, published, dryrun=False, collection_id=COLL, transport=True,
+            text=None, before=None, **target):
+    """`remove` with `ids` in the file, over a published collection linking `published`."""
+    bucket = _publish(tmp_path, published, collection_id, before)
+    f = tmp_path / "ids.txt"
+    f.write_bytes(("".join(f"{i}\n" for i in ids) if text is None else text).encode())
+    api.load_log = tmp_path / "loads.log"
+    out, err = [], []
+    t = reg.Target(api=target.pop("api_url", api.url),
+                   collection_id=target.pop("expect_id", collection_id),
+                   bucket_url=bucket.as_uri(),
+                   transport=_transport() if transport is True else transport, **target)
+    rc = reg.remove(t, f, dryrun=dryrun, log=lambda m: out.append(str(m)),
+                    warn=lambda m: err.append(str(m)))
+    return Run(rc, "\n".join(out), "\n".join(err), tmp_path)
+
+
+def _sent(tmp_path):
+    return _removal((tmp_path / "loads.log.removal.sql").read_text())
+
+
+def test_remove_takes_out_exactly_the_named_ids(env, api):
+    items = _items(5)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a1", "a3"], [items[0], items[2], items[4]])
+    assert r.rc == 0, r.all
+    assert sorted(api.items) == ["a0", "a2", "a4"]
+    assert _sent(env) == (COLL, ["a1", "a3"])
+    assert r.loads == [("removal", "1", "db=stacdb", "pw=set")]
+    assert "DONE: 2 item(s) removed" in r.out
+    # The collection row is never written or removed.
+    assert api.collection == _collection(COLL)
+
+
+def test_remove_leaves_the_same_id_in_another_collection(env, api):
+    items = _items(2)
+    _in_sync(api, items)
+    api.items["other"] = _item("a1", collection="elsewhere")
+    r = _remove(env, api, ["a1"], items[:1])
+    assert r.rc == 0, r.all
+    assert sorted((d["collection"], d["id"]) for d in api.items.values()) == \
+        [(COLL, "a0"), ("elsewhere", "a1")]
+
+
+def test_remove_does_not_touch_an_orphan_it_was_not_given(env, api):
+    items = _items(4)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a2"], items[:2])      # a3 is orphaned too
+    assert r.rc == 0, r.all
+    assert sorted(api.items) == ["a0", "a1", "a3"]
+
+
+def test_remove_refuses_an_id_the_collection_still_links(env, api):
+    """One linked id among good ones refuses the lot."""
+    items = _items(4)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a1", "a2", "a3"], items[:2])
+    assert r.rc == 1
+    assert "1 of the 3 id(s) are still linked" in r.err and "a1" in r.err
+    assert (r.writes, r.probes, len(api.items)) == (0, 0, 4)
+
+
+def test_remove_compares_the_id_not_the_href(env, api):
+    """A linked id whose href is percent-encoded is still that id."""
+    items = [_item("a b"), _item("c")]
+    _in_sync(api, items)
+    r = _remove(env, api, ["a b"], items)
+    assert r.rc == 1 and "still linked" in r.err
+    assert r.writes == 0
+
+
+@pytest.mark.parametrize("item_id, href", [
+    ("a(1)", "a%281%29.json"), ("é", "%C3%A9.json"), ("a+b", "a%2Bb.json"),
+    ("a:b", "a%3Ab.json"), ("a%2Bb", "a%2Bb.json"), ("a b", "x/a%20b.json"),
+    ("a%20b", "a%20b.json"), ("a.b", "a.b.json"),
+    ("a", "items%2Fa.json"), ("a b", "a+b.json"), ("a b", "a%2520b.json"),
+    ("scene-1", "scene-1_stac.json"), ("scene-1", "scene-1/item.json")])
+def test_remove_sees_a_link_however_its_href_spells_the_id(env, api, item_id, href):
+    """register decodes only %20 in an href and refuses a body of another id; remove reads
+    no body, so a link it cannot match to a served item refuses the removal."""
+    items = [_item("keep"), _item(item_id)]
+    _in_sync(api, items)
+
+    def relink(bucket):
+        c = json.loads((bucket / "collection.json").read_text())
+        c["links"][1]["href"] = href
+        (bucket / "collection.json").write_text(json.dumps(c))
+    r = _remove(env, api, [item_id], items[:1] + [_item("placeholder")], before=relink)
+    assert r.rc == 1 and ("still linked" in r.err or "another spelling" in r.err), r.all
+    assert r.writes == 0 and len(api.items) == 2
+
+
+def test_remove_refuses_while_a_published_item_is_not_registered(env, api):
+    items = _items(4)
+    _in_sync(api, items[1:])
+    r = _remove(env, api, ["a3"], items[:3])
+    assert r.rc == 1 and "1 published item link(s)" in r.err and "'a0'" in r.err
+    assert r.writes == 0 and len(api.items) == 3
+
+
+def test_remove_never_takes_an_id_that_was_not_named(env, api):
+    items = _items(4)
+    _in_sync(api, items)
+    r = _remove(env, api, ["gone1", "gone2"], items[:1])
+    assert r.rc == 0 and "to remove  : 0" in r.out, r.all
+    assert r.writes == 0 and len(api.items) == 4
+
+
+def test_a_failed_check_after_the_removal_says_the_items_are_gone(env, api, no_retry_sleep):
+    items = _items(3)
+    _in_sync(api, items)
+    api.fail_after_removal = True
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1 and "the database removed 1 item(s)" in r.err, r.all
+    assert "Run this again" in r.err
+
+
+@pytest.mark.parametrize("line", ["a1 ", " a1", "a1\t", "a1\u2028", "\u00a0a1"])
+def test_remove_refuses_a_line_with_space_around_the_id(env, api, line):
+    """Trimmed, it could name another item than the one on the line."""
+    items = _items(3)
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text=f"a2\n{line}\n")
+    assert r.rc == 1 and "space around" in r.err
+    assert r.writes == 0 and len(api.items) == 3
+
+
+def test_remove_reads_only_a_newline_as_the_end_of_an_id(env, api):
+    items = _items(3) + [_item("a1\u2028a2")]
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text="a1\u2028a2\r\n\n")
+    assert r.rc == 0, r.all
+    assert sorted(api.items) == ["a0", "a1", "a2"]
+
+
+def test_a_byte_order_mark_is_not_part_of_the_first_id(env, api):
+    items = _items(3)
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text="\ufeffa1\na2\n")
+    assert r.rc == 0, r.all
+    assert list(api.items) == ["a0"]
+
+
+def test_remove_refuses_a_collection_that_is_not_the_published_one(env, api):
+    items = _items(2)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a1"], items[:1], expect_id="another")
+    assert r.rc == 1 and "collection id mismatch" in r.err
+    assert r.writes == 0
+
+
+@pytest.mark.parametrize("text", ["", "\n  \n"])
+def test_remove_refuses_an_empty_list(env, api, text):
+    items = _items(2)
+    _in_sync(api, items)
+    r = _remove(env, api, [], items[:1], text=text)
+    assert r.rc == 1 and ("missing or empty" in r.err or "no ids in" in r.err)
+    assert r.writes == 0
+
+
+def test_removing_twice_is_safe(env, api):
+    items = _items(3)
+    _in_sync(api, items)
+    assert _remove(env, api, ["a1", "a2"], items[:1]).rc == 0
+    r = _remove(env, api, ["a1", "a2"], items[:1])
+    assert r.rc == 0, r.all
+    assert "not served : 2, skipped" in r.out and "DONE: 0 item(s)" in r.out
+    assert len(r.loads) == 1      # the first run's
+
+
+def test_remove_sends_only_what_is_served(env, api):
+    items = _items(3)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a2", "gone"], items[:2])
+    assert r.rc == 0, r.all
+    assert _sent(env) == (COLL, ["a2"])
+    assert "not served : 1, skipped" in r.out
+
+
+def test_remove_dryrun_probes_and_removes_nothing(env, api):
+    items = _items(3)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a2"], items[:2], dryrun=True)
+    assert r.rc == 0, r.all
+    assert (r.writes, r.probes, len(api.items)) == (0, 1, 3)
+    assert "nothing sent" in r.out and "DONE" not in r.out
+
+
+@pytest.mark.parametrize("ids", [["a2"], ["gone"]])
+def test_remove_dryrun_refuses_an_unreachable_host(env, api, monkeypatch, ids):
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("SSH_PROBE_RC", "255")
+    r = _remove(env, api, ids, items[:2], dryrun=True)
+    assert r.rc == 1 and "cannot reach" in r.err
+
+
+def test_remove_fails_when_an_id_is_still_served_after_it(env, api):
+    items = _items(3)
+    _in_sync(api, items)
+    api.apply_removal = False
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1 and "1 id(s) are still served" in r.err
+
+
+@pytest.mark.parametrize("said", ["1", "3", "", "None"])
+def test_remove_fails_when_the_database_counts_another_number(env, api, monkeypatch, said):
+    """Two ids sent; any other answer than 2 fails on the host, before the success line."""
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("FAKE_PYPGSTAC_REMOVED", said)
+    r = _remove(env, api, ["a1", "a2"], items[:1])
+    assert r.rc == 1 and "removal of 2 item(s) failed" in r.err
+
+
+def test_an_unconfirmed_removal_says_the_items_may_be_gone(env, api, monkeypatch):
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("SSH_SILENT_SUCCESS", "1")
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1 and "the items may be gone" in r.err
+
+
+def test_a_feature_with_no_id_is_a_refusal_not_a_traceback(env, api, monkeypatch):
+    items = _items(2)
+    _in_sync(api, items)
+
+    def no_id(*a, **k):
+        raise KeyError("id")
+    monkeypatch.setattr(reg, "ids_registered", no_id)
+    r = _remove(env, api, ["a1"], items[:1])
+    assert r.rc == 1 and "could not read the ids the API serves" in r.err
+    assert r.writes == 0
+
+
+def test_a_failed_removal_says_it_is_all_or_nothing(env, api, monkeypatch):
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("FAKE_PYPGSTAC_REMOVE_RC", "1")
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1 and "all or nothing" in r.err
+    assert len(api.items) == 3
+
+
+def test_remove_refuses_a_launcher_that_reaches_another_database(env, api, monkeypatch):
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("FAKE_PYPGSTAC_DB", "elsewhere")
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1
+    assert r.loads == [] and len(api.items) == 3
+
+
+def test_a_truncated_removal_never_reaches_the_database(env, api, monkeypatch):
+    items = _items(3)
+    _in_sync(api, items)
+    monkeypatch.setenv("SSH_TRUNCATE", "1")
+    r = _remove(env, api, ["a2"], items[:2])
+    assert r.rc == 1
+    assert r.loads == [] and len(api.items) == 3
+
+
+def test_remove_needs_a_transport(env, api):
+    items = _items(2)
+    _in_sync(api, items)
+    r = _remove(env, api, ["a1"], items[:1], transport=None)
+    assert r.rc == 1 and "no transport is configured" in r.err
+
+
+def test_remove_refuses_an_api_that_does_not_answer(env, api, no_retry_sleep):
+    items = _items(2)
+    _in_sync(api, items)
+    api.fail["/search"] = 503
+    r = _remove(env, api, ["a1"], items[:1])
+    assert r.rc == 1 and "does not answer" in r.err
+    assert r.writes == 0
+
+
+def test_remove_refuses_a_list_too_long_for_one_statement(env, api):
+    items = [_item(f"{i:05d}" + "x" * 200) for i in range(600)]
+    _in_sync(api, items)
+    r = _remove(env, api, [d["id"] for d in items[1:]], items[:1], chunk=600)
+    assert r.rc == 1 and "too many for one removal" in r.err
+    assert r.writes == 0 and len(api.items) == 600
+
+
+AWKWARD = ["it's", 'say "hi"', "100% (a)", "back\\slash", "$(touch x)`x`", "é", "a;b--c", "''"]
+
+
+def test_an_awkward_id_reaches_the_statement_as_it_is(env, api):
+    """Through two shells and SQL quoting, over the real remote script."""
+    items = [_item("keep")] + [_item(i) for i in AWKWARD]
+    _in_sync(api, items)
+    bucket = [items[0]]
+    r = _remove(env, api, AWKWARD, bucket)
+    assert r.rc == 0, r.all
+    assert _sent(env) == (COLL, sorted(AWKWARD))
+    assert list(api.items) == ["keep"]
+
+
+def test_the_real_fire_passes_the_removal_as_one_string(capsys):
+    """fire reads an argument as a Python literal when it is one; the statement is not."""
+    import fire
+
+    asked = []
+
+    class StubDB:
+        def query_one(self, query):
+            asked.append(query)
+            return 2
+
+    class StubCLI:
+        def __init__(self):
+            self._db = StubDB()
+
+    sql = reg.removal_sql(COLL, AWKWARD)
+    fire.Fire(StubCLI, command=["_db", "query_one", sql])
+    assert asked == [sql]
+    assert capsys.readouterr().out == "2\n"
+
+
+@pytest.mark.parametrize("kind, removing", [("items", 1), ("removal", None)])
+def test_a_count_goes_with_a_removal_and_nothing_else(kind, removing):
+    with pytest.raises(ValueError, match="a count to remove"):
+        reg.remote_script(_transport(), kind, 1, removing=removing)
+
+
+@pytest.mark.parametrize("coll, ids", [("", ["a"]), (" ", ["a"]), (None, ["a"]), (COLL, [])])
+def test_a_removal_always_names_a_collection_and_ids(coll, ids):
+    with pytest.raises(ValueError):
+        reg.removal_sql(coll, ids)

@@ -20,7 +20,7 @@ that is done to a published catalogue belongs here.
   both directions, and every item body compared by digest. Never by count: a STAC API
   omits ids it does not have without reporting an error, so equal counts can hide unequal
   sets. A body that could not be read is an error, never "unchanged".
-- **Register** with upserts only, collection before items. Nothing deletes. `drift`
+- **Register** with upserts only, collection before items. It deletes nothing. `drift`
   registers only what the API is missing or serves differently, which keeps it stateless:
   a skipped run is picked up by the next one. Every write is followed by a check that the
   API now serves the body that was sent.
@@ -46,10 +46,10 @@ Managed with [uv](https://docs.astral.sh/uv/). Install from git rather than PyPI
 
 ```toml
 [tool.uv.sources]
-stacs = { git = "https://github.com/NewGraphEnvironment/stacs", tag = "v0.6.0" }
+stacs = { git = "https://github.com/NewGraphEnvironment/stacs", tag = "v0.8.0" }
 ```
 
-Without uv: `pip install "stacs @ git+https://github.com/NewGraphEnvironment/stacs@v0.6.0"`.
+Without uv: `pip install "stacs @ git+https://github.com/NewGraphEnvironment/stacs@v0.8.0"`.
 
 <!-- --8<-- [end:home] -->
 
@@ -71,7 +71,7 @@ require = "data"        # every item must carry this asset key
 forbid = ["legacy"]     # no item may carry any of these
 
 [transport]             # only for commands that write
-host = "user@stac-host.example.org"
+host = "user@stac-host.example.org"   # or leave it out and set STACS_HOST
 db = "pgstac"
 env_file = "/srv/stac/.env"           # sourced on the host before loading
 workdir = "/srv/stac"                 # cd here on the host
@@ -92,6 +92,15 @@ type = "string"             # a JSON Schema fragment, one table per property
 title = "My property"
 ```
 
+**The host can come from the environment.** `stacs` reads `STACS_HOST` when neither `--host`
+nor `host` in `[transport]` gives one, so a config can be shared by people who each reach the
+host their own way. A config that names a host is never overridden by the variable, and an
+empty `--host ""` is an error. Only the commands that write read it.
+
+```sh
+export STACS_HOST=user@stac-host.example.org
+```
+
 Flags override the catalogue and transport settings. The asset rules can be added to by a
 flag but never loosened: a declared `require` cannot be replaced, and `--forbid-asset`
 adds keys. Pointing at another collection id does not drop them.
@@ -110,8 +119,8 @@ row, so `register` reads every other collection's definition of it just before t
 and again after it, whatever happened in between, and fails if one was lost or changed. The host needs pypgstac 0.9.6 or later.
 
 **No setting is a secret.** Writes go over ssh to the STAC host, which runs
-`pypgstac load --method upsert` there; the database password stays on the host and is
-named (`password_env`), never given. Each load first asks that connection which database
+`pypgstac` there: `load --method upsert`, or for `remove` one delete statement. The database password stays on the host and is
+named (`password_env`), never given. Each write first asks that connection which database
 it reached and refuses anything but `db`. The config refuses unknown keys, so a `password`
 line is an error rather than a silently ignored secret.
 
@@ -125,6 +134,7 @@ stacs verify   --config stacs.toml --out-dir verify_report/   # changes nothing
 stacs register --config stacs.toml --mode drift               # what the API lacks or serves stale
 stacs register --config stacs.toml --mode all --dryrun
 stacs register --config stacs.toml --mode ids --ids-file ids.txt
+stacs remove   --config stacs.toml --ids-file withdrawn.txt   # items no longer published
 stacs audit    --config stacs.toml --dir build/items/ --expect 120
 stacs validate --dir build/items/
 
@@ -137,12 +147,12 @@ find build/items -name '*.json' ! -name collection.json \
 `load` checks every item against the declared collection and asset rules before sending,
 and refuses an id that appears twice; it exits 1 if there was nothing to load.
 
-`--dryrun` writes nothing, and it still reaches the host, and for `register` the API too.
-`register` asks the API for one item of the collection, and both commands run
+`--dryrun` writes nothing, and it still reaches the host, and for `register` and `remove` the API too.
+Those two ask the API for one item of the collection, and all three commands run
 `ssh <host> true`, so a dryrun that passes means they answered, and one that cannot reach
 them exits 1. It then stops: `all` and `ids` before
 fetching any item body, `drift` after comparing every body with the API but before the
-asset audit, `load` after its checks. None of them runs the script on the host, so the env
+asset audit, `load` after its checks, `remove` after looking up the ids. None of them runs the script on the host, so the env
 file, pypgstac and the database check are first exercised by a real load. When `verify`
 reports the collection `same`, `stacs load collection` with a downloaded copy of the
 published `collection.json` is the smallest real load: it upserts the body the database
@@ -155,6 +165,18 @@ a collection id that does not match the published `collection.json`, an item lin
 duplicated, outside the collection's scheme (http and https count as one) or pointing at a
 body that names another id, a body that could not be fetched, an item that fails the audit,
 an unreachable host.
+
+`register` deletes nothing, so an item the catalogue has withdrawn stays in the API, and
+`verify` reports it orphaned, until `remove` takes it out. Publish the collection without
+the items and register it, then name them, one id a line, with no space around it. `remove` refuses the whole list if the
+published collection still links one of them, or links an item the API does not serve, since
+that could be one of them under another spelling. Both go by an item's id being its file name
+(What it assumes, below). It never looks for orphans itself. It
+removes them from the one collection in a single statement, all or none, then asks the API
+again and fails if one is still served. An id the API does not serve is skipped, so a
+second run is safe. `--dryrun` checks the ids and reaches the API and the host. To put an
+item back, publish it again and `register`, or `stacs load items` with its JSON. One run
+takes a few thousand ids; a longer list is refused, to be split.
 
 `ids` mode checks only the ids it registered. If `collection.json` changed, run `verify`
 after it: pgstac serves items hydrated against their collection, so a collection change can

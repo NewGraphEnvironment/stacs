@@ -3,6 +3,21 @@
 Versions track the package. A tag is a release consumers can pin with
 `tag = "vX.Y.Z"` in `[tool.uv.sources]`; `pyproject.toml` carries the same version.
 
+## 0.8.0
+
+- `register`, `load` and `remove` read the STAC host from the `STACS_HOST` environment
+  variable when neither `--host` nor `host` in `[transport]` gives one, so a shared config
+  need not name it. A config that names a host is never overridden by the variable. A blank
+  `host` in the config counts as not given; a blank `--host` is an error, now also when it
+  is only spaces (#28).
+
+## 0.7.0
+
+- New `stacs remove --ids-file FILE` takes withdrawn items out of the API: exactly the ids
+  named, from the configured collection, once the published `collection.json` no longer
+  links them and every item it does link is registered. It is one statement, all or none,
+  and is checked by asking the API again. An id already gone is skipped. `register` still deletes nothing (#26).
+
 ## 0.6.0
 
 - **Behaviour change:** an href a published body supplies is fetched only within the scheme

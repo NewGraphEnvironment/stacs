@@ -27,6 +27,13 @@ pypgstac = ["uv", "run", "pypgstac"]
 """
 
 
+@pytest.fixture(autouse=True)
+def no_saved_host(monkeypatch):
+    """A machine that runs a catalogue has STACS_HOST set, and `--host is required` would
+    then never be reached here. Each test that wants it sets it."""
+    monkeypatch.delenv("STACS_HOST", raising=False)
+
+
 @pytest.fixture
 def cfg_file(tmp_path):
     p = tmp_path / "stacs.toml"
@@ -595,3 +602,156 @@ def test_load_items_takes_the_flag_and_load_collection_does_not():
     kinds = load._subparsers._group_actions[0].choices
     assert "require_receipt" in {a.dest for a in kinds["items"]._actions}
     assert "require_receipt" not in {a.dest for a in kinds["collection"]._actions}
+
+
+# =============================================================================
+# remove
+# =============================================================================
+
+@pytest.fixture
+def captured_remove(monkeypatch):
+    seen = {}
+
+    def fake(target, ids_file, dryrun=False):
+        seen.update(target=target, ids_file=ids_file, dryrun=dryrun)
+        return 0
+    monkeypatch.setattr(cli, "remove", fake)
+    return seen
+
+
+def test_remove_builds_the_target_and_passes_the_file(cfg_file, captured_remove):
+    assert cli.main(["remove", "--config", str(cfg_file), "--ids-file", "ids.txt"]) == 0
+    t = captured_remove["target"]
+    assert (t.collection_id, t.transport.db) == ("any-collection", "stacdb")
+    assert (captured_remove["ids_file"], captured_remove["dryrun"]) == ("ids.txt", False)
+
+
+def test_remove_passes_dryrun(cfg_file, captured_remove):
+    assert cli.main(["remove", "--config", str(cfg_file), "--ids-file", "i", "--dryrun"]) == 0
+    assert captured_remove["dryrun"] is True
+
+
+def test_remove_needs_its_ids_file(cfg_file, captured_remove, capsys):
+    with pytest.raises(SystemExit) as e:
+        cli.main(["remove", "--config", str(cfg_file)])
+    assert e.value.code == 2 and captured_remove == {}
+
+
+# =============================================================================
+# The host from the environment (#28)
+# =============================================================================
+
+SAVED = "saved@h.example.invalid"
+HOST_LINE = 'host = "user@host.example.invalid"\n'
+
+
+@pytest.fixture
+def cfg_no_host(tmp_path):
+    assert HOST_LINE in CONFIG
+    p = tmp_path / "nohost.toml"
+    p.write_text(CONFIG.replace(HOST_LINE, ""))
+    return p
+
+
+def _register(cfg, *extra):
+    return cli.main(["register", "--config", str(cfg), "--mode", "all", *extra])
+
+
+def test_the_host_comes_from_the_environment_when_nothing_else_names_one(
+        cfg_no_host, captured_run, monkeypatch):
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    assert _register(cfg_no_host) == 0
+    assert captured_run[0][0].transport.host == SAVED
+
+
+def test_load_and_remove_read_it_too(tmp_path, cfg_no_host, captured_remove, monkeypatch,
+                                     probes):
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps({"type": "Collection", "id": "any-collection"}))
+    assert cli.main(["load", "collection", "--config", str(cfg_no_host), str(p),
+                     "--dryrun"]) == 0
+    assert probes == [SAVED]
+    assert cli.main(["remove", "--config", str(cfg_no_host), "--ids-file", "i"]) == 0
+    assert captured_remove["target"].transport.host == SAVED
+
+
+def test_a_config_that_names_a_host_is_not_overridden_by_the_environment(
+        cfg_file, captured_run, monkeypatch):
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    assert _register(cfg_file) == 0
+    assert captured_run[0][0].transport.host == "user@host.example.invalid"
+
+
+def test_the_flag_wins_over_the_config_and_the_environment(cfg_file, cfg_no_host,
+                                                           captured_run, monkeypatch):
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    for cfg in (cfg_file, cfg_no_host):
+        assert _register(cfg, "--host", "flag@h.example.invalid") == 0
+    assert [c[0].transport.host for c in captured_run] == ["flag@h.example.invalid"] * 2
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_host_in_the_config_falls_through_to_the_environment(
+        tmp_path, captured_run, monkeypatch, blank):
+    cfg = tmp_path / "blank.toml"
+    cfg.write_text(CONFIG.replace(HOST_LINE, f'host = "{blank}"\n'))
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    assert _register(cfg) == 0
+    assert captured_run[0][0].transport.host == SAVED
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_host_flag_is_refused_though_the_environment_names_one(
+        cfg_file, captured_run, monkeypatch, capsys, blank):
+    """An unset variable in the caller's own command, so not a request for the default."""
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    assert _register(cfg_file, "--host", blank) == 2
+    assert "--host is required" in capsys.readouterr().err and captured_run == []
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_no_host_anywhere_names_all_three_places(cfg_no_host, captured_run, monkeypatch,
+                                                 capsys, value):
+    if value is not None:
+        monkeypatch.setenv("STACS_HOST", value)
+    assert _register(cfg_no_host) == 2
+    err = capsys.readouterr().err
+    assert "--host" in err and "host in [transport]" in err and "STACS_HOST" in err
+    assert captured_run == []
+
+
+@pytest.mark.parametrize("bad", ["0", "false", "[]"])
+def test_a_host_of_the_wrong_type_does_not_fall_through(tmp_path, captured_run, monkeypatch,
+                                                        capsys, bad):
+    """These are falsy in Python, so a plain truth test would read them as blank."""
+    cfg = tmp_path / "t.toml"
+    cfg.write_text(CONFIG.replace(HOST_LINE, f"host = {bad}\n"))
+    monkeypatch.setenv("STACS_HOST", SAVED)
+    assert _register(cfg) == 2
+    assert "host must be a string" in capsys.readouterr().err and captured_run == []
+
+
+def test_an_option_shaped_host_in_the_environment_is_refused(cfg_no_host, captured_run,
+                                                             monkeypatch, capsys):
+    monkeypatch.setenv("STACS_HOST", "-oProxyCommand=x")
+    assert _register(cfg_no_host) == 2
+    assert "invalid ssh host" in capsys.readouterr().err and captured_run == []
+
+
+def test_verify_and_audit_never_read_it(tmp_path, cfg_no_host, monkeypatch):
+    """Proved by a value `register` refuses: a command that read it would refuse too."""
+    monkeypatch.setenv("STACS_HOST", "-oProxyCommand=x")
+    targets = []
+
+    def fake_run(target, *a, **k):
+        targets.append(target)
+        return 0
+
+    monkeypatch.setattr(cli, "run", fake_run)
+    assert cli.main(["verify", "--config", str(cfg_no_host)]) == 0
+    assert targets[0].transport is None
+    d = tmp_path / "items"
+    d.mkdir()
+    (d / "a.json").write_text(json.dumps(_item("a")))
+    assert cli.main(["audit", "--config", str(cfg_no_host), "--dir", str(d)]) == 0
